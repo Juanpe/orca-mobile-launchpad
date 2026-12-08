@@ -1,5 +1,6 @@
 // Pure parsers for Xcode's JSON outputs, kept apart from the code that runs the tools so tests
 // can feed them fixtures.
+import { dirname, isAbsolute, join } from 'node:path'
 import type { Device } from '../types'
 
 type SimctlDevice = {
@@ -135,6 +136,78 @@ export function compareVersions(a: string, b: string): number {
 /** True when an `.xcscheme` builds an app (`BuildableName = "X.app"`). */
 export function schemeBuildsApp(xml: string): boolean {
   return /BuildableName\s*=\s*"[^"]+\.app"/.test(xml)
+}
+
+/** Resolves `.xcodeproj` paths referenced by a `.xcworkspace/contents.xcworkspacedata` XML file,
+ *  handling both flat `<FileRef>` entries and nested `<Group location="...">` containers. */
+export function parseWorkspaceProjects(xml: string, workspacePath: string): string[] {
+  const wsDir = dirname(workspacePath)
+  const projects = new Set<string>()
+  const groupStack: string[] = [wsDir]
+  const resolveLoc = (raw: string, parentDir: string): string | undefined => {
+    const colon = raw.indexOf(':')
+    if (colon < 0) return undefined
+    const kind = raw.slice(0, colon)
+    const rel = raw.slice(colon + 1)
+    if (!rel) return parentDir
+    if (kind === 'absolute') return rel
+    if (kind === 'container' || kind === 'self') return isAbsolute(rel) ? rel : join(wsDir, rel)
+    if (kind === 'group') return isAbsolute(rel) ? rel : join(parentDir, rel)
+    return undefined
+  }
+  const tagRe = /<(\/?)(Group|FileRef)\b([^>]*)>/g
+  for (const m of xml.matchAll(tagRe)) {
+    const closing = m[1] === '/'
+    const tag = m[2]!
+    const attrs = m[3] ?? ''
+    const selfClosing = /\/\s*$/.test(attrs)
+    const locMatch = /location\s*=\s*"([^"]+)"/.exec(attrs)
+    const parentDir = groupStack[groupStack.length - 1] ?? wsDir
+    if (tag === 'Group') {
+      if (closing) {
+        if (groupStack.length > 1) groupStack.pop()
+      } else if (!selfClosing) {
+        const nextDir = locMatch ? resolveLoc(locMatch[1]!, parentDir) ?? parentDir : parentDir
+        groupStack.push(nextDir)
+      }
+    } else if (tag === 'FileRef' && !closing && locMatch) {
+      const resolved = resolveLoc(locMatch[1]!, parentDir)
+      if (resolved && resolved.endsWith('.xcodeproj')) projects.add(resolved)
+    }
+  }
+  return [...projects]
+}
+
+/** Extracts target names (and `.app` targets) from a `project.pbxproj` file as a fast fallback
+ *  when no `.xcscheme` files exist on disk yet. Indentation-agnostic (handles Xcode, XcodeGen, and Tuist). */
+export function parsePbxprojTargets(pbxproj: string): { schemes: string[]; appSchemes: string[] } {
+  const schemes = new Set<string>()
+  const appSchemes = new Set<string>()
+  const secMatch = /\/\*\s*Begin PBXNativeTarget section\s*\*\/([\s\S]*?)\/\*\s*End PBXNativeTarget section\s*\*\//.exec(
+    pbxproj
+  )
+  const region = secMatch?.[1] ?? pbxproj
+  const isaRe = /\bisa\s*=\s*PBXNativeTarget\s*;/g
+  for (const m of region.matchAll(isaRe)) {
+    const start = m.index ?? 0
+    // Scan forward with brace depth tracking so any indentation or nested dict inside the target block works.
+    let depth = 1
+    let end = start + m[0].length
+    while (end < region.length && depth > 0) {
+      const ch = region[end++]
+      if (ch === '{') depth++
+      else if (ch === '}') depth--
+    }
+    const body = region.slice(start, end)
+    const nameMatch = /\bname\s*=\s*(?:"([^"]+)"|([^\s;]+))\s*;/.exec(body)
+    const name = (nameMatch?.[1] ?? nameMatch?.[2])?.trim()
+    if (!name) continue
+    schemes.add(name)
+    if (/productType\s*=\s*"com\.apple\.product-type\.application"/.test(body)) {
+      appSchemes.add(name)
+    }
+  }
+  return { schemes: [...schemes].sort(), appSchemes: [...appSchemes].sort() }
 }
 
 /** The lines worth showing from a failed `xcodebuild` or Gradle log: compiler and linker errors first,

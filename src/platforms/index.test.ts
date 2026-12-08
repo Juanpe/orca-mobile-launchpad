@@ -1,6 +1,9 @@
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { assert, test } from 'orca/testing'
 import type { Device } from '../types'
-import { availableDevice, chooseDestination } from './index'
+import { availableDevice, chooseDestination, listTargets } from './index'
 
 const sim: Device = { platform: 'ios', kind: 'simulator', udid: 'A', name: 'iPhone 18', state: 'booted', os: '27.0' }
 const shutSim: Device = { ...sim, udid: 'B', name: 'iPhone 17', state: 'shutdown' }
@@ -26,4 +29,36 @@ test('the worktree destination first, then the last used one, then the first sen
   // The last used device of the other platform does not count.
   assert.equal(chooseDestination('android', devices, 'web', undefined, phone), emulator)
   assert.equal(chooseDestination('android', [sim], 'web', undefined, emulator), undefined)
+})
+
+test('listTargets discovers iOS workspace schemes from disk without invoking xcodebuild', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'launchpad-schemes-'))
+  try {
+    const ws = join(root, 'Brewlog.xcworkspace')
+    const iosProj = join(root, 'iOS', 'Brewlog.xcodeproj')
+    await mkdir(ws, { recursive: true })
+    await mkdir(join(iosProj, 'xcshareddata', 'xcschemes'), { recursive: true })
+    await writeFile(
+      join(ws, 'contents.xcworkspacedata'),
+      `<?xml version="1.0" encoding="UTF-8"?>
+<Workspace version="1.0">
+  <FileRef location="group:iOS/Brewlog.xcodeproj"></FileRef>
+</Workspace>`
+    )
+    await writeFile(
+      join(iosProj, 'xcshareddata', 'xcschemes', 'Brewlog.xcscheme'),
+      '<Scheme><BuildableReference BuildableName="Brewlog.app"/></Scheme>'
+    )
+    await writeFile(
+      join(iosProj, 'xcshareddata', 'xcschemes', 'BrewlogKit.xcscheme'),
+      '<Scheme><BuildableReference BuildableName="BrewlogKit.framework"/></Scheme>'
+    )
+    const result = await listTargets('ios', ws)
+    assert.deepEqual(result, {
+      schemes: ['Brewlog', 'BrewlogKit'],
+      appSchemes: ['Brewlog']
+    })
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
 })

@@ -5,7 +5,14 @@ import { dirname, join, relative } from 'node:path'
 import { exec } from '../exec'
 import { spawnRunner, workDir, writeScript } from './runner'
 import type { Destination, Device, ProjectRef } from '../types'
-import { parseDevicectlDevices, parseSchemes, parseSimctlDevices, schemeBuildsApp } from './ios-parse'
+import {
+  parseDevicectlDevices,
+  parsePbxprojTargets,
+  parseSchemes,
+  parseSimctlDevices,
+  parseWorkspaceProjects,
+  schemeBuildsApp
+} from './ios-parse'
 
 /** Where a repository keeps its iOS app: the root, or a conventional mobile folder. Only these
  *  are searched, so a folder that merely contains other repositories (say "Side Projects") does
@@ -70,22 +77,20 @@ export async function listSchemes(projectPath: string): Promise<string[]> {
   const { stdout } = await exec(
     'xcrun',
     ['xcodebuild', '-list', '-json', containerFlag(projectPath), projectPath],
-    { timeoutMs: 90_000 }
+    { timeoutMs: 30_000 }
   )
   return parseSchemes(stdout)
 }
 
-/** Schemes whose `.xcscheme` builds an `.app`: the ones worth running. Looks in the workspace,
- *  the projects it references (or sits beside) and each project's shared and user schemes.
- *  Swift package schemes Xcode generates have no file, so they never count. */
-export async function listAppSchemes(projectPath: string): Promise<string[]> {
+/** Reads `.xcscheme` files (and `project.pbxproj` native targets as fallback) directly from the
+ *  workspace and its referenced `.xcodeproj`s without invoking `xcodebuild -list`, which can stall
+ *  or fail when SwiftPM packages are unresolved. */
+export async function listDiskSchemes(projectPath: string): Promise<{ schemes: string[]; appSchemes: string[] }> {
   const projects = new Set<string>()
   const containers = [projectPath]
   if (projectPath.endsWith('.xcworkspace')) {
     const data = await readFile(join(projectPath, 'contents.xcworkspacedata'), 'utf8').catch(() => '')
-    for (const [, location] of data.matchAll(/location\s*=\s*"(?:group|container):([^"]+\.xcodeproj)"/g)) {
-      projects.add(join(dirname(projectPath), location!))
-    }
+    for (const proj of parseWorkspaceProjects(data, projectPath)) projects.add(proj)
   } else {
     projects.add(projectPath)
   }
@@ -96,15 +101,32 @@ export async function listAppSchemes(projectPath: string): Promise<string[]> {
     const users = await readdir(join(container, 'xcuserdata')).catch(() => [] as string[])
     for (const user of users) schemeDirs.push(join(container, 'xcuserdata', user, 'xcschemes'))
   }
+  const all = new Set<string>()
   const apps = new Set<string>()
   for (const dir of schemeDirs) {
     const files = await readdir(dir).catch(() => [] as string[])
     for (const file of files.filter((f) => f.endsWith('.xcscheme'))) {
+      const name = file.replace(/\.xcscheme$/, '')
+      all.add(name)
       const xml = await readFile(join(dir, file), 'utf8').catch(() => '')
-      if (schemeBuildsApp(xml)) apps.add(file.replace(/\.xcscheme$/, ''))
+      if (schemeBuildsApp(xml)) apps.add(name)
     }
   }
-  return [...apps].sort()
+  if (apps.size === 0) {
+    for (const proj of projects) {
+      const pbx = await readFile(join(proj, 'project.pbxproj'), 'utf8').catch(() => '')
+      if (!pbx) continue
+      const parsed = parsePbxprojTargets(pbx)
+      for (const s of parsed.schemes) all.add(s)
+      for (const a of parsed.appSchemes) apps.add(a)
+    }
+  }
+  return { schemes: [...all].sort(), appSchemes: [...apps].sort() }
+}
+
+/** Schemes whose `.xcscheme` builds an `.app`: the ones worth running. */
+export async function listAppSchemes(projectPath: string): Promise<string[]> {
+  return (await listDiskSchemes(projectPath)).appSchemes
 }
 
 export async function listDevices(): Promise<{ devices: Device[]; error?: string }> {
