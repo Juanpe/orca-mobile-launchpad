@@ -177,13 +177,17 @@ export async function startRun(request: RunRequest, outFile: string): Promise<nu
   return spawnRunner(script, args, dirname(request.projectPath), outFile)
 }
 
+/** Awk program used by `RUN_SCRIPT` to extract the built product directory from `xcodebuild -showBuildSettings`. */
+export const PRODUCT_LOOKUP_AWK = String.raw`/^ *TARGET_BUILD_DIR = /{print $2; exit}`
+
 /**
  * The runner. It writes its phase to the status file (one word, `failed:<reason>` or
  * `crashed:<report path>`), which the worker polls to drive the status bar and the panel, keeps
  * the build's output in the log file, and prints the build and the app's console to the terminal.
  * SIGTERM to its process group (Stop) ends the app and marks the run `stopped`.
  */
-export const RUN_SCRIPT = String.raw`#!/bin/bash
+export const RUN_SCRIPT =
+  String.raw`#!/bin/bash
 # Mobile Launchpad iOS runner. Written by the Mobile Launchpad Orca plugin; rewritten on every run.
 set -o pipefail
 STATUS="$1"; KIND="$2"; UDID="$3"; CONTAINER_FLAG="$4"; CONTAINER="$5"
@@ -231,7 +235,9 @@ else
   xcb -quiet build 2>&1 | tee -a "$LOG" || fail "Build failed"
 fi
 
-PRODUCTS=$(xcb -showBuildSettings 2> /dev/null | awk -F ' = ' '/^ *TARGET_BUILD_DIR = /{print $2; exit}')
+PRODUCTS=$(xcb -showBuildSettings 2> /dev/null | awk -F ' = ' '` +
+  PRODUCT_LOOKUP_AWK +
+  String.raw`')
 [ -d "$PRODUCTS" ] || fail "Scheme $SCHEME builds no app (is it a library or package scheme?). Pick an app scheme under Build."
 APP="$PRODUCTS/$SCHEME.app"
 [ -d "$APP" ] || APP=$(ls -td "$PRODUCTS"/*.app 2> /dev/null | head -1)
