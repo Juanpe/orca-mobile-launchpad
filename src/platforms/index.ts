@@ -11,7 +11,7 @@ import {
   startAndroidRun
 } from './android'
 import { preferredAndroidDestination, preferredModule, summarizeAndroidCrash } from './android-parse'
-import { findProjects as findIosProjects, listAppSchemes, listDevices as listIosDevices, listSchemes, startRun as startIosRun } from './ios'
+import { findProjects as findIosProjects, listDevices as listIosDevices, listDiskSchemes, listSchemes, startRun as startIosRun } from './ios'
 import { preferredDestination as preferredIosDestination, preferredScheme, summarizeCrash } from './ios-parse'
 
 /** iOS projects first (Xcode workspace before project), then Gradle builds. */
@@ -33,8 +33,16 @@ export async function listTargets(platform: Platform, project: string): Promise<
     const [schemes, appSchemes] = await Promise.all([listModules(project), listAppModules(project)])
     return { schemes, appSchemes }
   }
-  const [schemes, appSchemes] = await Promise.all([listSchemes(project), listAppSchemes(project)])
-  return { schemes, appSchemes }
+  const disk = await listDiskSchemes(project)
+  if (disk.appSchemes.length > 0) return disk
+  try {
+    const listed = await listSchemes(project)
+    const merged = [...new Set([...disk.schemes, ...listed])].sort()
+    return { schemes: merged, appSchemes: disk.appSchemes }
+  } catch (e) {
+    if (disk.schemes.length > 0) return disk
+    throw e
+  }
 }
 
 export function defaultTarget(platform: Platform, project: string, targets: { schemes: string[]; appSchemes: string[] }): string | undefined {

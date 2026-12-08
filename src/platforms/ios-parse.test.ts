@@ -6,8 +6,10 @@ import {
   schemeBuildsApp,
   summarizeCrash,
   parseDevicectlDevices,
+  parsePbxprojTargets,
   parseSchemes,
   parseSimctlDevices,
+  parseWorkspaceProjects,
   preferredDestination,
   preferredScheme
 } from './ios-parse'
@@ -126,4 +128,50 @@ test('crash summary: exception, reason and the crashed thread', () => {
   assert.match(summary, /Fatal error: Index out of range/)
   assert.match(summary, /Thread 1 crashed \(com.apple.main-thread\)/)
   assert.match(summary, /Barista\s+CartView.total/)
+})
+
+test('parseWorkspaceProjects resolves flat, grouped, and absolute .xcodeproj references', () => {
+  const xml = `<?xml version="1.0" encoding="UTF-8"?>
+<Workspace version="1.0">
+  <FileRef location="group:iOS/Brewlog.xcodeproj"></FileRef>
+  <Group location="group:Apps" name="Apps">
+    <FileRef location="group:Widget/BrewlogWidget.xcodeproj"/>
+    <FileRef location="container:macOS/BrewlogMac.xcodeproj"/>
+  </Group>
+  <FileRef location="absolute:/opt/Shared/Extra.xcodeproj"/>
+  <FileRef location="group:Packages/BrewlogKit"/>
+</Workspace>`
+  assert.deepEqual(parseWorkspaceProjects(xml, '/repo/Brewlog.xcworkspace'), [
+    '/repo/iOS/Brewlog.xcodeproj',
+    '/repo/Apps/Widget/BrewlogWidget.xcodeproj',
+    '/repo/macOS/BrewlogMac.xcodeproj',
+    '/opt/Shared/Extra.xcodeproj'
+  ])
+})
+
+test('parsePbxprojTargets extracts native app and library targets across indentation styles', () => {
+  const pbx = `
+/* Begin PBXNativeTarget section */
+		AA01 /* Brewlog */ = {
+			isa = PBXNativeTarget;
+			buildPhases = (
+				BB01 /* Sources */,
+			);
+			name = "Brewlog";
+			productReference = CC01 /* Brewlog.app */;
+			productType = "com.apple.product-type.application";
+		};
+    AA02 /* BrewlogKit */ = {
+      isa = PBXNativeTarget;
+      buildSettings = { FOO = BAR; };
+      name = BrewlogKit;
+      productType = "com.apple.product-type.framework";
+    };
+  AA03 /* BrewlogBarista */ = { isa = PBXNativeTarget; name = "BrewlogBarista"; productType = "com.apple.product-type.application"; };
+/* End PBXNativeTarget section */
+`
+  assert.deepEqual(parsePbxprojTargets(pbx), {
+    schemes: ['Brewlog', 'BrewlogBarista', 'BrewlogKit'],
+    appSchemes: ['Brewlog', 'BrewlogBarista']
+  })
 })
