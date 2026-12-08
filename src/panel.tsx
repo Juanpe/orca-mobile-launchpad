@@ -511,7 +511,9 @@ function deviceDescription(d: Device): string {
     return d.state === 'booted' ? `${os} · running` : os
   }
   if (d.kind === 'device') {
-    return d.state === 'connected' ? `iOS ${d.os} · ${transportLabel(d)}` : `iOS ${d.os} · not connected`
+    const osLabel = d.os ? `iOS ${d.os}` : 'iOS'
+    const prefix = d.model && d.model.toLowerCase() !== d.name.toLowerCase() ? `${d.model} · ${osLabel}` : osLabel
+    return d.state === 'connected' ? `${prefix} · ${transportLabel(d)}` : `${prefix} · ${d.unavailableReason ?? 'not connected'}`
   }
   return d.state === 'booted' ? `iOS ${d.os} · booted` : `iOS ${d.os}`
 }
