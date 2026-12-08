@@ -177,8 +177,72 @@ export async function startRun(request: RunRequest, outFile: string): Promise<nu
   return spawnRunner(script, args, dirname(request.projectPath), outFile)
 }
 
-/** Awk program used by `RUN_SCRIPT` to extract the built product directory from `xcodebuild -showBuildSettings`. */
-export const PRODUCT_LOOKUP_AWK = String.raw`/^ *TARGET_BUILD_DIR = /{print $2; exit}`
+/**
+ * Awk program used by `RUN_SCRIPT` to score all target blocks from `xcodebuild -showBuildSettings`
+ * and pick the `.app` target matching `scheme` over earlier dependency blocks (such as `Pods_*.framework`).
+ */
+export const PRODUCT_LOOKUP_AWK = String.raw`
+  function flush() {
+    d = (dir != "" ? dir : bdir)
+    if (d != "" && (full ~ /\.app$/ || ext == "app")) {
+      score = 1
+      if (ptype == "com.apple.product-type.application") score += 10
+      if (tname == scheme || full == scheme ".app" || pname == scheme) score += 20
+      if (score > best_score) {
+        best_score = score
+        best_dir = d
+        best_full = (full != "" ? full : (pname != "" ? pname ".app" : ""))
+      }
+    }
+    if (d != "" && fallback_dir == "") fallback_dir = d
+  }
+  /^Build settings for action .* and target / {
+    flush()
+    tname = $0
+    sub(/^Build settings for action .* and target /, "", tname)
+    sub(/:[ \t]*$/, "", tname)
+    dir = ""; bdir = ""; full = ""; ext = ""; ptype = ""; pname = ""
+    next
+  }
+  /^ *TARGET_BUILD_DIR = / { v = $0; sub(/^ *TARGET_BUILD_DIR = /, "", v); dir = v; next }
+  /^ *BUILT_PRODUCTS_DIR = / { v = $0; sub(/^ *BUILT_PRODUCTS_DIR = /, "", v); bdir = v; next }
+  /^ *FULL_PRODUCT_NAME = / { v = $0; sub(/^ *FULL_PRODUCT_NAME = /, "", v); full = v; next }
+  /^ *WRAPPER_EXTENSION = / { v = $0; sub(/^ *WRAPPER_EXTENSION = /, "", v); ext = v; next }
+  /^ *PRODUCT_TYPE = / { v = $0; sub(/^ *PRODUCT_TYPE = /, "", v); ptype = v; next }
+  /^ *PRODUCT_NAME = / { v = $0; sub(/^ *PRODUCT_NAME = /, "", v); pname = v; next }
+  END {
+    flush()
+    out_dir = (best_dir != "" ? best_dir : fallback_dir)
+    printf "%s\t%s\n", out_dir, best_full
+  }
+`
+
+/** Bash helper embedded in `RUN_SCRIPT` that maps noisy `devicectl` errors to actionable failure messages. */
+export const DIAGNOSE_DEVICE_ERR_SH = String.raw`diagnose_device_err() {
+  local file="$1"
+  local fallback="$2"
+  local body=""
+  [ -f "$file" ] && body="$(cat "$file")"
+  if printf '%s' "$body" | grep -qiE 'locked|passcode'; then
+    printf '%s' "Device is locked — unlock your device and run again"
+  elif printf '%s' "$body" | grep -qiE 'developer mode'; then
+    printf '%s' "Developer Mode is off — enable it in Settings → Privacy & Security on your device"
+  elif printf '%s' "$body" | grep -qiE 'not been explicitly trusted|untrusted|verify the developer|code signature|provisioning|profile'; then
+    printf '%s' "App signing or developer certificate not trusted — check Signing & Capabilities or trust it on device"
+  elif printf '%s' "$body" | grep -qiE 'not paired|trust this computer'; then
+    printf '%s' "Device is not paired — unlock it and tap Trust on this Mac"
+  elif printf '%s' "$body" | grep -qiE 'timed out|timeout|unable to connect|tunnel|unreachable|could not find|no device'; then
+    printf '%s' "Could not reach the device — unlock it or connect via USB cable"
+  else
+    local detail=""
+    detail="$(printf '%s\n' "$body" | grep -E '^(ERROR:|Underlying Error:|NSLocalizedDescription)' | tail -n 1 | sed 's/^[[:space:]]*//')"
+    if [ -n "$detail" ]; then
+      printf '%s: %s' "$fallback" "$detail"
+    else
+      printf '%s' "$fallback"
+    fi
+  fi
+}`
 
 /**
  * The runner. It writes its phase to the status file (one word, `failed:<reason>` or
@@ -198,11 +262,16 @@ status() { printf '%s\n' "$*" > "$STATUS"; }
 step() { printf '\n\033[1;36m▸ %s\033[0m\n' "$*"; printf '▸ %s\n' "$*" >> "$LOG"; }
 fail() { printf '✗ %s\n' "$*" >> "$LOG"; status "failed:$*"; printf '\n\033[1;31m✗ %s\033[0m\n' "$*"; exit 1; }
 LAUNCH_OUT="$LOG.launch"
+INSTALL_OUT="$LOG.install"
 # Runs the app's console, keeping a copy of its output to tell a failed launch from an app that ended.
 console() {
   : > "$LAUNCH_OUT"
   (set -o pipefail; "$@" 2>&1 | tee "$LAUNCH_OUT")
 }
+
+` +
+  DIAGNOSE_DEVICE_ERR_SH +
+  String.raw`
 
 trap 'status stopped; printf "\n\033[33m■ Stopped\033[0m\n"; exit 130' INT TERM
 
@@ -235,12 +304,27 @@ else
   xcb -quiet build 2>&1 | tee -a "$LOG" || fail "Build failed"
 fi
 
-PRODUCTS=$(xcb -showBuildSettings 2> /dev/null | awk -F ' = ' '` +
+BUILD_SETTINGS=$(xcb -showBuildSettings 2> /dev/null)
+if [ -z "$BUILD_SETTINGS" ] && [ "$KIND" = device ]; then
+  BUILD_SETTINGS=$(xcrun xcodebuild "$CONTAINER_FLAG" "$CONTAINER" -scheme "$SCHEME" -configuration "$CONFIG" -destination "generic/platform=iOS" -showBuildSettings 2> /dev/null)
+fi
+PARSED_PRODUCT=$(printf '%s\n' "$BUILD_SETTINGS" | awk -v scheme="$SCHEME" '` +
   PRODUCT_LOOKUP_AWK +
   String.raw`')
+IFS=$'\t' read -r PRODUCTS FULL_PRODUCT <<EOF
+$PARSED_PRODUCT
+EOF
 [ -d "$PRODUCTS" ] || fail "Scheme $SCHEME builds no app (is it a library or package scheme?). Pick an app scheme under Build."
-APP="$PRODUCTS/$SCHEME.app"
-[ -d "$APP" ] || APP=$(ls -td "$PRODUCTS"/*.app 2> /dev/null | head -1)
+APP=""
+case "$FULL_PRODUCT" in
+  *.app) [ -d "$PRODUCTS/$FULL_PRODUCT" ] && APP="$PRODUCTS/$FULL_PRODUCT" ;;
+esac
+if [ -z "$APP" ] && [ -d "$PRODUCTS/$SCHEME.app" ]; then
+  APP="$PRODUCTS/$SCHEME.app"
+elif [ -z "$APP" ]; then
+  APP=$(ls -td "$PRODUCTS"/*.app 2> /dev/null | head -1)
+fi
+case "$APP" in *.app) ;; *) APP="" ;; esac
 [ -d "$APP" ] || fail "Scheme $SCHEME builds no .app in $PRODUCTS. Pick an app scheme under Build."
 BUNDLE_ID=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Info.plist" 2> /dev/null)
 EXECUTABLE=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$APP/Info.plist" 2> /dev/null)
@@ -260,15 +344,29 @@ if [ "$KIND" = simulator ]; then
   console xcrun simctl launch --console --terminate-running-process "$UDID" "$BUNDLE_ID" \
     || grep -q "$BUNDLE_ID: [0-9]" "$LAUNCH_OUT" || fail "Could not launch the app"
 else
-  xcrun devicectl device install app --device "$UDID" "$APP" || fail "Could not install on the device"
+  : > "$INSTALL_OUT"
+  if ! (set -o pipefail; xcrun devicectl device install app --device "$UDID" --timeout 180 "$APP" 2>&1 | tee "$INSTALL_OUT" | tee -a "$LOG"); then
+    fail "$(diagnose_device_err "$INSTALL_OUT" "Could not install on the device")"
+  fi
   status launching
-  step "Launching (Stop in Mobile Launchpad ends the app)"
+  step "Launching $BUNDLE_ID on device (Stop in Mobile Launchpad ends the app)"
   touch "$MARK"
-  status running
-  # The console ends with an error too when the app is closed on the iPhone or another worktree
-  # launches it: it only failed to launch if devicectl never said it launched it.
-  console xcrun devicectl device process launch --device "$UDID" --terminate-existing --console "$BUNDLE_ID" \
-    || grep -q "Launched application" "$LAUNCH_OUT" || fail "Could not launch the app (is the iPhone locked?)"
+  : > "$LAUNCH_OUT"
+  # Keep phase at launching until devicectl confirms the process started, then flip to running.
+  (set -o pipefail; xcrun devicectl device process launch --device "$UDID" --terminate-existing --console "$BUNDLE_ID" 2>&1 \
+    | tee "$LAUNCH_OUT" \
+    | awk -v sf="$STATUS" '
+        !launched && (/Launched application/ || /Waiting for .* to exit/) {
+          launched = 1
+          print "running" > sf
+          close(sf)
+        }
+        { print; fflush() }
+      ') || true
+  if ! grep -q "Launched application" "$LAUNCH_OUT"; then
+    cat "$LAUNCH_OUT" >> "$LOG"
+    fail "$(diagnose_device_err "$LAUNCH_OUT" "Could not launch the app")"
+  fi
 fi
 
 # The app's console ended: a crash on the simulator leaves a report on this Mac.
