@@ -615,8 +615,19 @@ export default function activate(orca: OrcaWorkerApi): void {
     const run = runs.get(workspace.path)
     const path = kind === 'crash' ? run?.crashPath : run?.logPath
     if (!path) return { opened: false }
-    // Console reads both build logs and .ips crash reports.
-    await exec('open', ['-a', 'Console', path]).catch(() => exec('open', [path]))
+    // Modern Console.app renders `.ips` crash reports well, but silently ignores temp `.log`
+    // build logs outside ~/Library/Logs, so open build logs in the default text editor (`open -t`).
+    if (process.platform === 'darwin') {
+      if (kind === 'crash') {
+        await exec('open', ['-a', 'Console', path])
+          .catch(() => exec('open', ['-t', path]))
+          .catch(() => exec('open', [path]))
+      } else {
+        await exec('open', ['-t', path]).catch(() => exec('open', [path]))
+      }
+    } else {
+      await exec('xdg-open', [path])
+    }
     return { opened: true }
   })
 

@@ -207,18 +207,23 @@ SIGNING=""
 # $SIGNING is unquoted on purpose: empty for simulators, one flag for devices.
 xcb() { xcrun xcodebuild "$CONTAINER_FLAG" "$CONTAINER" -scheme "$SCHEME" -configuration "$CONFIG" -destination "id=$UDID" $SIGNING "$@"; }
 
+ORCA_BIN="$(command -v orca 2>/dev/null || true)"
+if [ -z "$ORCA_BIN" ] && [ -x "/Applications/Orca.app/Contents/Resources/bin/orca" ]; then
+  ORCA_BIN="/Applications/Orca.app/Contents/Resources/bin/orca"
+fi
+
 if [ "$KIND" = simulator ]; then
   status preparing
   step "Booting simulator"
-  xcrun simctl bootstatus "$UDID" -b > /dev/null || fail "Could not boot the simulator"
-  if [ "$OPEN_SIM" = 1 ]; then
-    # Orca's emulator pane when this runs in an Orca terminal; else Simulator.app if installed.
-    if command -v orca > /dev/null && orca emulator attach "$UDID" --json > /dev/null 2>&1; then
-      printf "  Simulator shown in Orca's emulator pane\n"
+  BOOT_OUT=$(xcrun simctl bootstatus "$UDID" -b 2>&1) || {
+    printf '%s\n' "$BOOT_OUT" >> "$LOG"
+    BOOT_REASON=$(printf '%s\n' "$BOOT_OUT" | grep -v '^[[:space:]]*$' | tail -n 1)
+    if [ -n "$BOOT_REASON" ]; then
+      fail "Could not boot the simulator: $BOOT_REASON"
     else
-      open -g -b com.apple.iphonesimulator --args -CurrentDeviceUDID "$UDID" 2> /dev/null || true
+      fail "Could not boot the simulator"
     fi
-  fi
+  }
 fi
 
 status building
@@ -246,6 +251,14 @@ MARK="$LOG.launched"
 if [ "$KIND" = simulator ]; then
   xcrun simctl install "$UDID" "$APP" || fail "Could not install on the simulator"
   status launching
+  if [ "$OPEN_SIM" = 1 ]; then
+    # Focus Orca's emulator pane or Simulator.app only after build & install succeed so compiler errors stay visible.
+    if [ -n "$ORCA_BIN" ] && "$ORCA_BIN" emulator attach "$UDID" --focus --json > /dev/null 2>&1; then
+      printf "  Simulator shown in Orca's emulator pane\n"
+    else
+      open -g -b com.apple.iphonesimulator --args -CurrentDeviceUDID "$UDID" 2> /dev/null || true
+    fi
+  fi
   step "Launching (Stop in Mobile Launchpad ends the app)"
   touch "$MARK"
   status running
