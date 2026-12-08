@@ -21,6 +21,10 @@ export type Device = Destination & {
   state: 'booted' | 'shutdown' | 'connected' | 'unavailable'
   /** Physical devices only. */
   transport?: 'wifi' | 'cable'
+  /** Human-readable hardware model when reported (e.g. `iPhone 18 Pro`, `iPad Air 11-inch`). */
+  model?: string
+  /** Actionable reason why a physical device cannot be run on yet (e.g. `Enable Developer Mode`). */
+  unavailableReason?: string
   os: string
   /** Simulators only: what `simctl create` needs to make a sibling. */
   deviceTypeId?: string

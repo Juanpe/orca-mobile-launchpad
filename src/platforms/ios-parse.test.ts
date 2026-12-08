@@ -127,3 +127,109 @@ test('crash summary: exception, reason and the crashed thread', () => {
   assert.match(summary, /Thread 1 crashed \(com.apple.main-thread\)/)
   assert.match(summary, /Barista\s+CartView.total/)
 })
+
+test('simctl: includes specialized runtimes such as iPhone Duo', () => {
+  const raw = JSON.stringify({
+    devices: {
+      'com.apple.CoreSimulator.SimRuntime.iOS-27-2-iPhone19-4': [
+        { udid: 'DUO-1', name: 'iPhone Duo', state: 'Booted', isAvailable: true, deviceTypeIdentifier: 'dt.iPhone-Duo' }
+      ]
+    }
+  })
+  const sims = parseSimctlDevices(raw)
+  assert.deepEqual(
+    sims.map((d) => [d.udid, d.os, d.state]),
+    [['DUO-1', '27.2', 'booted']]
+  )
+})
+
+test('devicectl: Xcode 27 properties schema detects Developer Mode, pairing, model, idle Wi-Fi, and stale unavailable transport', () => {
+  // Sanitized from real Xcode 27.2 `xcrun devicectl list devices --json-output` output:
+  // idle paired Wi-Fi devices report `properties.connection.state: "disconnected"` with `transportType: "localNetwork"`,
+  // while Developer Mode uses `{ enabled: { mode: 1 } }` / `{ disabled: {} }`.
+  const raw = JSON.stringify({
+    result: {
+      devices: [
+        {
+          identifier: 'ID-WIFI',
+          properties: {
+            connection: { pairingState: 'paired', state: 'disconnected', transportType: 'localNetwork' },
+            hardware: { udid: 'U-WIFI', reality: 'physical', platform: 'iOS', marketingName: 'iPad Air 11-inch' },
+            software: { osVersionNumber: { stringValue: '27.2' } },
+            state: { name: 'Studio iPad', developerModeStatus: { enabled: { mode: 1 } } }
+          }
+        },
+        {
+          identifier: 'ID-CABLE',
+          properties: {
+            connection: { pairingState: 'paired', state: 'connected', transportType: 'wired' },
+            hardware: { udid: 'U-CABLE', reality: 'physical', platform: 'iOS', marketingName: 'iPhone 18 Pro' },
+            software: { osVersionNumber: { stringValue: '27.2.1' } },
+            state: { name: 'Test iPhone', developerModeStatus: { enabled: { mode: 1 } } }
+          }
+        },
+        {
+          identifier: 'ID-DEVMODE',
+          properties: {
+            connection: { pairingState: 'paired', state: 'connected', transportType: 'wired' },
+            hardware: { udid: 'U-DEVMODE', reality: 'physical', platform: 'iOS', marketingName: 'iPhone 17' },
+            software: { osVersionNumber: { stringValue: '27.0' } },
+            state: { name: 'QA iPhone', developerModeStatus: { disabled: {} } }
+          }
+        },
+        {
+          identifier: 'ID-STALE',
+          properties: {
+            connection: { pairingState: 'paired', state: 'unavailable', transportType: 'localNetwork' },
+            hardware: { udid: 'U-STALE', reality: 'physical', platform: 'iOS' },
+            software: { osVersionNumber: { stringValue: '27.1' } },
+            state: { name: 'Offline iPhone', developerModeStatus: { enabled: { mode: 1 } } }
+          }
+        },
+        {
+          identifier: 'ID-UNPAIRED',
+          properties: {
+            connection: { pairingState: 'unpaired', state: 'disconnected' },
+            hardware: { udid: 'U-UNPAIRED', reality: 'physical', platform: 'iOS' },
+            software: { osVersionNumber: { stringValue: '27.1' } },
+            state: { name: 'New iPhone' }
+          }
+        }
+      ]
+    }
+  })
+  const devices = parseDevicectlDevices(raw)
+  assert.deepEqual(
+    devices.map((d) => ({
+      udid: d.udid,
+      name: d.name,
+      state: d.state,
+      transport: d.transport ?? null,
+      os: d.os,
+      model: d.model ?? null,
+      unavailableReason: d.unavailableReason ?? null
+    })),
+    [
+      { udid: 'U-CABLE', name: 'Test iPhone', state: 'connected', transport: 'cable', os: '27.2.1', model: 'iPhone 18 Pro', unavailableReason: null },
+      { udid: 'U-WIFI', name: 'Studio iPad', state: 'connected', transport: 'wifi', os: '27.2', model: 'iPad Air 11-inch', unavailableReason: null },
+      { udid: 'U-DEVMODE', name: 'QA iPhone', state: 'unavailable', transport: 'cable', os: '27.0', model: 'iPhone 17', unavailableReason: 'Enable Developer Mode' },
+      { udid: 'U-UNPAIRED', name: 'New iPhone', state: 'unavailable', transport: null, os: '27.1', model: null, unavailableReason: 'Trust this Mac' },
+      { udid: 'U-STALE', name: 'Offline iPhone', state: 'unavailable', transport: 'wifi', os: '27.1', model: null, unavailableReason: 'Offline' }
+    ]
+  )
+})
+
+test('extractBuildErrors keeps indented detail lines beneath multi-line xcodebuild errors', () => {
+  const log = [
+    'xcodebuild: error: Could not resolve package dependencies:',
+    "  the package manifest at '/Users/me/DerivedData/Brewlog/SourcePackages/checkouts/MediaKit/Package.swift' cannot be accessed",
+    "  the package manifest at '/Users/me/DerivedData/Brewlog/SourcePackages/checkouts/MediaKit/Package.swift' cannot be accessed",
+    '',
+    '✗ Build failed'
+  ].join('\n')
+  assert.deepEqual(extractBuildErrors(log), [
+    'xcodebuild: error: Could not resolve package dependencies:',
+    "the package manifest at '/Users/me/DerivedData/Brewlog/SourcePackages/checkouts/MediaKit/Package.swift' cannot be accessed",
+    '✗ Build failed'
+  ])
+})
