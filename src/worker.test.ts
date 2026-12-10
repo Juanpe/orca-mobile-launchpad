@@ -379,6 +379,63 @@ test('a worktree with iOS and Android: switching platform resets variant and des
   }
 })
 
+test('a worktree runs its iOS and Android apps side by side, and each tab keeps its choices', async () => {
+  const root = await fakeWorktree()
+  try {
+    const android = await addAndroid(root)
+    const host = hostFor(root, { 'terminal.create': { terminalId: 't-1' }, 'terminal.list': { terminals: [{ id: 't-1' }], truncated: false } })
+    const worker = await mountWorker(main, { host, events: ['workspace.changed'], commands: ['launchpad.run', 'launchpad.stop'] })
+    await worker.request('state.get')
+    await worker.request('config.update', {
+      scheme: 'App',
+      configuration: 'Release',
+      destination: { platform: 'ios', kind: 'simulator', udid: 'SIM', name: 'iPhone 18 Pro' }
+    })
+    let s = await worker.request('run')
+    const ios = s.run
+    assert.equal(ios.platform, 'ios')
+
+    // Android builds while iOS goes on: its own process and files.
+    await worker.request('config.update', { project: android })
+    await worker.request('config.update', { destination: { platform: 'android', kind: 'simulator', udid: 'Pixel_9', name: 'Pixel 9' } })
+    s = await worker.request('run')
+    assert.equal(s.run.platform, 'android')
+    assert.equal(s.run.phase, 'preparing')
+    assert.equal(s.platformRuns.ios?.phase, 'preparing')
+    assert.equal(s.platformRuns.ios?.pid, ios.pid)
+    assert.notEqual(s.run.pid, ios.pid)
+    assert.notEqual(s.run.statusPath, ios.statusPath)
+    assert.notEqual(s.run.outPath, ios.outPath)
+    assert.deepEqual(s.otherRuns, []) // the worktree's own runs are not "other worktrees"
+
+    // Back on iOS: its scheme, configuration and destination come back; its run is the card's.
+    s = await worker.request('config.update', { project: join(root, 'App.xcworkspace') })
+    assert.equal(s.config.scheme, 'App')
+    assert.equal(s.config.configuration, 'Release')
+    assert.equal(s.config.destination?.udid, 'SIM')
+    assert.equal(s.run.platform, 'ios')
+
+    // The launchpad command reports both, and stops only the platform asked for.
+    await until(async () => (await readdir(join(process.env.MOBILE_LAUNCHPAD_WORKDIR!, 'requests'))).includes('.alive'))
+    const status = await launchpad(root, 'status')
+    assert.match(status.out, /iOS preparing · Android preparing/)
+    const stopped = await launchpad(root, 'stop', '--android')
+    assert.match(stopped.out, /Stopped Brewlog in bill-customer/)
+    s = await worker.request('state.get')
+    assert.equal(s.platformRuns.android?.phase, 'stopped')
+    assert.equal(s.run.phase, 'preparing')
+
+    // Stop in the card ends the selected platform's run only; without --ios/--android, both.
+    s = await worker.request('stop', {})
+    assert.equal(s.run.phase, 'stopped')
+    const none = await launchpad(root, 'stop')
+    assert.match(none.out, /Nothing runs in bill-customer/)
+    await worker.deactivate()
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
 test('a worktree with no destination runs on the last device used, or the first one when that is gone', async () => {
   const root = await fakeWorktree()
   const other = await fakeWorktree()

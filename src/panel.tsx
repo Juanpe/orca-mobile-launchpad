@@ -82,6 +82,8 @@ const destinationTab = atom('destinationTab', 'simulators', { persist: 'plugin' 
 const pickerOpen = atom('pickerOpen', true, { persist: 'plugin' })
 
 let schemesFor: string | undefined
+/** What each project answered last: switching platform back shows it at once while it asks again. */
+const schemesSeen = new Map<string, { schemes: string[]; appSchemes: string[]; configurations?: string[]; error?: string }>()
 
 async function guarded(label: string, action: () => Promise<unknown>): Promise<void> {
   set(busy, label)
@@ -95,15 +97,25 @@ async function guarded(label: string, action: () => Promise<unknown>): Promise<v
   }
 }
 
+function showSchemes(answer: { schemes: string[]; appSchemes: string[]; configurations?: string[]; error?: string }): void {
+  set(schemes, answer.schemes)
+  set(appSchemes, answer.appSchemes ?? [])
+  set(configurations, answer.configurations?.length ? answer.configurations : null)
+  set(schemesError, answer.error)
+}
+
 async function loadSchemes(refresh = false): Promise<void> {
-  set(schemes, null)
+  const project = schemesFor
+  const seen = project && !refresh ? schemesSeen.get(project) : undefined
+  if (seen) showSchemes(seen)
+  else set(schemes, null)
   try {
     const answer = await plugin.request('schemes.list', { refresh }, { timeoutMs: 120_000 })
-    set(schemes, answer.schemes)
-    set(appSchemes, answer.appSchemes ?? [])
-    set(configurations, answer.configurations?.length ? answer.configurations : null)
-    set(schemesError, answer.error)
+    if (project) schemesSeen.set(project, answer)
+    if (project !== schemesFor) return // the platform changed again meanwhile
+    showSchemes(answer)
   } catch (e) {
+    if (project !== schemesFor || seen) return // keep what is shown
     set(schemes, [])
     set(schemesError, (e as Error).message)
   }
@@ -155,7 +167,8 @@ export function setup(ctx: PanelContext): void {
     const run = current.run
     const celebrating = run.phase === 'running' && Date.now() - (run.phaseStartedAt ?? 0) < LAUNCH_CELEBRATION_MS
     const elsewhere = current.otherRuns.some((o) => isActive(o.run.phase))
-    if (isActive(run.phase) || celebrating || elsewhere) update(tick, (n) => n + 1)
+    const otherPlatform = Object.values(current.platformRuns).some((r) => isActive(r.phase))
+    if (isActive(run.phase) || celebrating || elsewhere || otherPlatform) update(tick, (n) => n + 1)
   }, ANIMATION_MS)
   ;(timer as { unref?: () => void }).unref?.() // never keeps a test process alive
   // Keep the destination list current while the panel is on screen (both lists take ~0.1s).
@@ -208,6 +221,21 @@ function transportLabel(d: { transport?: 'wifi' | 'cable' }): string {
   return d.transport === 'cable' ? 'Cable' : 'Wi-Fi'
 }
 
+/** Opens (or brings back) the terminal tab that follows only the app's logs. */
+function showConsole(path: string, platform?: Platform): Promise<void> {
+  return guarded('console', () => plugin.request('worktree.show', { path, platform, console: true }))
+}
+
+/** A platform tab's label, with how its run goes when it is not the tab on screen. */
+function platformTabLabel(p: Platform, s: LaunchpadState, selected: boolean): string {
+  const name = p === 'ios' ? '🍏 iOS' : '🤖 Android'
+  const run = s.platformRuns[p]
+  if (selected || !run) return name
+  if (isActive(run.phase)) return `${name} · ${progressOf(run, Date.now())}%`
+  if (run.phase === 'running' || run.phase === 'failed' || run.phase === 'crashed') return `${name} · ${PHASE[run.phase].label}`
+  return name
+}
+
 function LaunchCard({ s }: { s: LaunchpadState }) {
   const run = s.run
   const phase = PHASE[run.phase]
@@ -252,9 +280,10 @@ function LaunchCard({ s }: { s: LaunchpadState }) {
               size="sm"
               variant={p === platform ? 'solid' : 'ghost'}
               disabled={read(busy) !== null || p === platform}
+              tooltip={p === platform ? undefined : `Switch to ${p === 'ios' ? 'iOS' : 'Android'}: both can build and run at the same time`}
               onPress={() => updateConfig('platform', { project: s.projects.find((x) => x.platform === p)!.path })}
             >
-              {p === 'ios' ? '🍏 iOS' : '🤖 Android'}
+              {platformTabLabel(p, s, p === platform)}
             </Button>
           ))}
         </Row>
@@ -297,6 +326,25 @@ function LaunchCard({ s }: { s: LaunchpadState }) {
             Run
           </Button>
         )}
+        {destination?.kind === 'simulator' && (live || device?.state === 'booted') ? (
+          <IconButton
+            icon="open-external"
+            label={platform === 'android' ? 'Show emulator' : 'Show simulator'}
+            tooltip={platform === 'android' ? "Show the emulator in Orca's emulator pane" : "Show the simulator in Orca's emulator pane"}
+            variant="outline"
+            disabled={disabled}
+            onPress={() => guarded('device', () => plugin.request('device.show', undefined, { timeoutMs: 70_000 }))}
+          />
+        ) : null}
+        {run.phase === 'running' && run.consolePath && s.canNavigate && s.workspace ? (
+          <IconButton
+            icon="file-text"
+            label="Logs"
+            tooltip="The app's logs in a terminal tab"
+            variant="outline"
+            onPress={() => showConsole(s.workspace!.path, platform)}
+          />
+        ) : null}
         {live ? (
           <IconButton
             icon="stop"
@@ -305,7 +353,7 @@ function LaunchCard({ s }: { s: LaunchpadState }) {
             variant="outline"
             tone="danger"
             disabled={disabled}
-            onPress={() => guarded('stop', async () => receive(await plugin.request('stop', {})))}
+            onPress={() => guarded('stop', async () => receive(await plugin.request('stop', { path: s.workspace?.path, platform })))}
           />
         ) : null}
       </Box>
@@ -354,7 +402,7 @@ function OtherRunCard({ other, canNavigate }: { other: OtherRun; canNavigate: bo
   read(tick) // redraw with the animation
   const progress = progressOf(run, Date.now())
   const show = (terminal: boolean) =>
-    guarded('show', () => plugin.request('worktree.show', { path: workspace.path, terminal }))
+    guarded('show', () => plugin.request('worktree.show', { path: workspace.path, platform: run.platform, terminal }))
   return (
     <Box border={phase.tone === 'neutral' ? true : phase.tone} radius="md" padding="sm" gap="xs">
       <Row justify="between" align="center" gap="xs">
@@ -397,13 +445,18 @@ function OtherRunCard({ other, canNavigate }: { other: OtherRun; canNavigate: bo
             Terminal
           </Button>
         ) : null}
+        {canNavigate && run.consolePath ? (
+          <Button size="sm" variant="ghost" icon="file-text" tooltip="The app's logs in a terminal tab" onPress={() => showConsole(workspace.path, run.platform)}>
+            Logs
+          </Button>
+        ) : null}
         {live ? (
           <Button
             size="sm"
             variant="ghost"
             tone="danger"
             icon="stop"
-            onPress={() => guarded('stop', async () => receive(await plugin.request('stop', { path: workspace.path })))}
+            onPress={() => guarded('stop', async () => receive(await plugin.request('stop', { path: workspace.path, platform: run.platform })))}
           >
             Stop
           </Button>
@@ -729,6 +782,8 @@ export default function Panel() {
   return (
     <Stack gap="md">
       <LaunchCard s={s} />
+      {/* Right under the card's destination chip, which opens and closes it like a dropdown. */}
+      {read(pickerOpen) ? <Destinations s={s} /> : null}
       <SchemeWarning s={s} />
       {s.run.phase === 'failed' ? <BuildFailure run={s.run} /> : null}
       {s.run.phase === 'crashed' ? <CrashReport run={s.run} /> : null}
@@ -739,7 +794,6 @@ export default function Panel() {
         </Callout>
       ) : null}
       <BuildSettings s={s} />
-      {read(pickerOpen) || !s.config.destination ? <Destinations s={s} /> : null}
     </Stack>
   )
 }

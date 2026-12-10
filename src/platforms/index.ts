@@ -2,7 +2,9 @@
 import { readFile } from 'node:fs/promises'
 import type { Destination, Device, Platform, ProjectRef, WorkspaceConfig } from '../types'
 import { worktreeSimulatorName } from '../types'
+import { exec } from '../exec'
 import {
+  emulatorSerial,
   findAndroidProjects,
   listAndroidDevices,
   listAppModules,
@@ -93,6 +95,9 @@ export type StartRequest = {
   config: Required<Pick<WorkspaceConfig, 'project' | 'scheme' | 'configuration' | 'destination'>>
   statusFile: string
   logFile: string
+  consoleFile: string
+  /** The run's worktree: Orca's emulator pane shows the device there. */
+  worktreePath: string
 }
 
 /** Starts the platform's runner; answers its process group's pid. */
@@ -107,6 +112,8 @@ export function startRun(request: StartRequest, outFile: string): Promise<number
         destination: config.destination,
         statusFile: request.statusFile,
         logFile: request.logFile,
+        consoleFile: request.consoleFile,
+        worktreePath: request.worktreePath,
         openEmulatorPane: true
       },
       outFile
@@ -120,10 +127,37 @@ export function startRun(request: StartRequest, outFile: string): Promise<number
       destination: config.destination,
       statusFile: request.statusFile,
       logFile: request.logFile,
+      consoleFile: request.consoleFile,
+      worktreePath: request.worktreePath,
       openSimulatorApp: true
     },
     outFile
   )
+}
+
+/**
+ * Shows a simulator or emulator in Orca's emulator pane of the worktree at `worktreePath`, as a run
+ * does. An iOS simulator Orca cannot show opens in Simulator.app. Throws when there is nothing to
+ * show (a phone, or an emulator that is not running).
+ */
+export async function showDevice(destination: Destination, worktreePath: string): Promise<void> {
+  if (destination.kind !== 'simulator') throw new Error('Only simulators and emulators can be shown')
+  const target = destination.platform === 'android' ? await emulatorSerial(destination.udid) : destination.udid
+  if (!target) throw new Error(`${destination.name} is not running: press Run to start it`)
+  // A login shell finds Orca's CLI the way the runner does.
+  const attached = await exec('/bin/zsh', [
+    '-lc',
+    'orca emulator attach "$1" --worktree "path:$2" --focus --json',
+    'mobile-launchpad',
+    target,
+    worktreePath
+  ], { timeoutMs: 60_000 }).then(() => true, () => false)
+  if (attached) return
+  if (destination.platform === 'ios') {
+    await exec('open', ['-b', 'com.apple.iphonesimulator', '--args', '-CurrentDeviceUDID', target])
+    return
+  }
+  throw new Error(`Could not show ${destination.name} in Orca`)
 }
 
 /** A crash report's title and summary: an iOS `.ips`, or Android's crash buffer (`.txt`). */

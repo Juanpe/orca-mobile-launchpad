@@ -49,6 +49,7 @@ Let's get back to work 🙂
 - 📱 **Simulators, emulators and phones:** iPhones and Android phones by cable or Wi-Fi. Plug one in and it shows up on its own.
 - 🌳 **Settings per worktree:** scheme or app module, configuration or build variant, and destination. A worktree with no destination, or whose one is unplugged or gone, runs on the last device used (in any worktree), or else the first available one.
 - 🧪 **A simulator per worktree:** "Simulator for this worktree" creates `<worktree> iPhone`, so several branches run side by side.
+- 🍏🤖 **iOS and Android at once:** a worktree with both builds and runs them side by side; each tab keeps its own scheme or module, configuration and destination, and shows how the other one goes.
 - 👀 **Runs in other worktrees:** their progress, failure or crash, with Stop, Go to worktree and Terminal.
 - 🧯 **Failures you can read:** the build errors and, after a crash, the exception and the crashed thread.
 - 🤖 **For agents:** `launchpad run` builds and runs from any terminal and exits with the result.

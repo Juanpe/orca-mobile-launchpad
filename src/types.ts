@@ -46,7 +46,12 @@ export type WorkspaceConfig = {
   /** iOS: Debug or Release. Android: the build variant, such as `debug`. */
   configuration: string
   destination?: Destination
+  /** The other platform's choices, kept while its tab is not selected so switching back restores them. */
+  byPlatform?: Partial<Record<Platform, PlatformChoice>>
 }
+
+/** What a worktree chose for one platform. */
+export type PlatformChoice = Pick<WorkspaceConfig, 'project' | 'scheme' | 'configuration' | 'destination'>
 
 export type RunPhase =
   | 'idle'
@@ -79,14 +84,21 @@ export type RunState = {
   crashSummary?: string
   /** The Orca terminal that follows the run's output; closing it does not stop the run. */
   terminalId?: string
-  /** The runner's process group, and the file its output goes to. */
+  /** A separate Orca terminal that follows only the app's console output. */
+  consoleTerminalId?: string
+  /** The runner's process group, the file it writes its phase to, and the file its output goes to. */
   pid?: number
+  statusPath?: string
   outPath?: string
+  consolePath?: string
   destinationName?: string
   scheme?: string
   /** Which app ran: older saved runs lack it. */
   platform?: Platform
 }
+
+/** Runs of the focused worktree by platform: iOS and Android can run side by side. */
+export type PlatformRuns = Partial<Record<Platform, RunState>>
 
 export type WorkspaceInfo = {
   /** The id Orca's terminal and workspace calls take. */
@@ -103,7 +115,10 @@ export type LaunchpadState = {
   workspace: WorkspaceInfo | null
   projects: ProjectRef[]
   config: WorkspaceConfig
+  /** The run of the selected platform (the project chosen in `config`). */
   run: RunState
+  /** Every platform's run in this worktree, the selected one included. */
+  platformRuns: PlatformRuns
   /** Runs in other worktrees that are in progress, running, or ended badly a moment ago. */
   otherRuns: OtherRun[]
   /** Whether Orca lets the plugin switch worktrees and focus terminals (`workspace:write`). */

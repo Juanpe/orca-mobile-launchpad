@@ -8,6 +8,7 @@ const STATE: LaunchpadState = {
   projects: [{ platform: 'ios', kind: 'workspace', path: '/w/App.xcworkspace', label: 'App.xcworkspace' }],
   config: { project: '/w/App.xcworkspace', scheme: 'App', configuration: 'Debug' },
   run: { phase: 'idle' },
+  platformRuns: {},
   otherRuns: [],
   canNavigate: true
 }
@@ -50,7 +51,7 @@ test('draws the worktree, its devices and the worktree simulator button', async 
   const view = await mount(panel, { host: host() })
   assert.ok(view.find({ type: 'Heading', text: 'App' }))
   const drawn = JSON.stringify(view.tree())
-  assert.ok(drawn.indexOf('"title":"Build"') < drawn.indexOf('Simulators ·'), 'Build settings sit above the destination picker')
+  assert.ok(drawn.indexOf('Simulators ·') < drawn.indexOf('"title":"Build"'), 'the destination picker opens right under the card, above the build settings')
   assert.ok(view.find({ type: 'Button', text: 'Simulator for this worktree' }))
   assert.ok(view.find({ type: 'ListItem', label: /iPhone 18 Pro/ }))
   await view.select({ type: 'Tabs' }, 'devices')
@@ -58,6 +59,17 @@ test('draws the worktree, its devices and the worktree simulator button', async 
   assert.ok(JSON.stringify(view.tree()).includes('iOS 27.2 · Wi-Fi'))
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.warnings, [])
+  await view.unmount()
+})
+
+test('the destination chip opens and closes the picker, also with no destination chosen', async () => {
+  const view = await mount(panel, { host: host() })
+  assert.ok(view.find({ type: 'Tabs', label: 'Destination' }))
+  await view.press({ type: 'Button', text: /^Automatic/ })
+  assert.equal(view.find({ type: 'Tabs', label: 'Destination' }), null)
+  await view.press({ type: 'Button', text: /^Automatic/ })
+  assert.ok(view.find({ type: 'Tabs', label: 'Destination' }))
+  assert.deepEqual(view.errors, [])
   await view.unmount()
 })
 
@@ -182,10 +194,42 @@ test('runs in other worktrees stay visible, with progress, navigation and stop',
   assert.ok(view.find({ type: 'Progress' }))
   assert.ok(view.find({ type: 'Text', text: 'Android' }))
   await view.press({ type: 'Button', text: 'Terminal' })
-  assert.deepEqual(shows, [{ path: '/w2', terminal: true }])
+  assert.deepEqual(shows, [{ path: '/w2', platform: 'android', terminal: true }])
   await view.press({ type: 'Button', text: 'Stop' })
-  assert.deepEqual(stops, [{ path: '/w2' }])
+  assert.deepEqual(stops, [{ path: '/w2', platform: 'android' }])
   assert.equal(view.find({ type: 'Heading', text: 'Other worktrees · 1' }), null)
+  assert.deepEqual(view.errors, [])
+  await view.unmount()
+})
+
+test("the other platform's run shows on its tab, and Stop ends only the selected one", async () => {
+  const stops: unknown[] = []
+  const both: LaunchpadState = {
+    ...STATE,
+    projects: [...STATE.projects, { platform: 'android', kind: 'gradle', path: '/w/android', label: 'android', name: 'Brewlog' }],
+    run: { phase: 'running', platform: 'ios', scheme: 'App', destinationName: 'iPhone 18 Pro', startedAt: 1, phaseStartedAt: 1 },
+    platformRuns: {
+      ios: { phase: 'running', platform: 'ios', scheme: 'App', destinationName: 'iPhone 18 Pro', startedAt: 1, phaseStartedAt: 1 },
+      android: { phase: 'building', platform: 'android', scheme: 'Brewlog', destinationName: 'Pixel 9', startedAt: Date.now(), phaseStartedAt: Date.now() }
+    }
+  }
+  const view = await mount(panel, {
+    host: mockHost({
+      requests: {
+        'state.get': () => both,
+        'schemes.list': () => ({ schemes: ['App'], appSchemes: ['App'] }),
+        'devices.list': () => ({ devices: DEVICES }),
+        stop: (input) => {
+          stops.push(input)
+          return both
+        }
+      }
+    })
+  })
+  assert.ok(view.find({ type: 'Button', text: '🍏 iOS' }))
+  assert.ok(view.find({ type: 'Button', text: /^🤖 Android · \d+%$/ }))
+  await view.press({ type: 'IconButton', label: 'Stop' })
+  assert.deepEqual(stops, [{ path: '/w', platform: 'ios' }])
   assert.deepEqual(view.errors, [])
   await view.unmount()
 })

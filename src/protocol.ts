@@ -1,5 +1,5 @@
 // The panel <-> worker contract, declared once: src/panel.tsx and src/worker.ts both read it.
-import type { Device, LaunchpadState, WorkspaceConfig } from './types'
+import type { Device, LaunchpadState, Platform, WorkspaceConfig } from './types'
 
 export {}
 
@@ -18,10 +18,13 @@ declare module 'orca' {
     'config.update': { input: Partial<WorkspaceConfig>; output: LaunchpadState }
     /** Build & run the focused workspace with its config. */
     run: { output: LaunchpadState }
-    /** Stop the focused workspace's run, or the one in the worktree at `path`. */
-    stop: { input: { path?: string }; output: LaunchpadState }
-    /** Shows the worktree at `path` in Orca, or its run's terminal. */
-    'worktree.show': { input: { path: string; terminal?: boolean }; output: { shown: boolean } }
+    /** Stop a run: the focused worktree's selected platform by default; with `path`, that worktree's
+     *  runs (only `platform`'s when given). */
+    stop: { input: { path?: string; platform?: Platform }; output: LaunchpadState }
+    /** Shows the worktree at `path` in Orca, or a run's terminal (`platform`'s, else its latest run). */
+    'worktree.show': { input: { path: string; platform?: Platform; terminal?: boolean; console?: boolean }; output: { shown: boolean } }
+    /** Shows the focused worktree's simulator or emulator in Orca's emulator pane. */
+    'device.show': { output: { shown: boolean } }
     /** Opens the last run's build log or crash report in Console. */
     'log.open': { input: { kind: 'build' | 'crash' }; output: { opened: boolean } }
     /** Create (or reuse) the "<worktree> iPhone" simulator from `baseUdid`'s model and OS, and

@@ -153,6 +153,10 @@ export type RunRequest = {
   statusFile: string
   /** The build's full output; also gets the runner's own step lines. */
   logFile: string
+  /** The app's console only: stdout/stderr and, on a simulator, its os_log messages. */
+  consoleFile: string
+  /** The worktree whose emulator pane shows the simulator. */
+  worktreePath: string
   openSimulatorApp: boolean
 }
 
@@ -172,7 +176,9 @@ export async function startRun(request: RunRequest, outFile: string): Promise<nu
     request.scheme,
     request.configuration,
     request.openSimulatorApp ? '1' : '0',
-    request.logFile
+    request.logFile,
+    request.consoleFile,
+    request.worktreePath
   ]
   return spawnRunner(script, args, dirname(request.projectPath), outFile)
 }
@@ -188,8 +194,17 @@ export const RUN_SCRIPT = String.raw`#!/bin/bash
 set -o pipefail
 STATUS="$1"; KIND="$2"; UDID="$3"; CONTAINER_FLAG="$4"; CONTAINER="$5"
 SCHEME="$6"; CONFIG="$7"; OPEN_SIM="$8"; LOG="$9"
+shift 9
+CONSOLE_LOG="$1"; [ -n "$CONSOLE_LOG" ] || CONSOLE_LOG=/dev/null
+WORKTREE="$2"
 : > "$LOG"
 
+# Shows the simulator in the run's worktree's emulator pane: without --worktree Orca would put it in
+# whichever worktree is active, as the runner is not in an Orca terminal.
+attach_pane() {
+  if [ -n "$WORKTREE" ]; then orca emulator attach "$1" --worktree "path:$WORKTREE" --json > /dev/null 2>&1
+  else orca emulator attach "$1" --json > /dev/null 2>&1; fi
+}
 status() { printf '%s\n' "$*" > "$STATUS"; }
 step() { printf '\n\033[1;36m▸ %s\033[0m\n' "$*"; printf '▸ %s\n' "$*" >> "$LOG"; }
 fail() { printf '✗ %s\n' "$*" >> "$LOG"; status "failed:$*"; printf '\n\033[1;31m✗ %s\033[0m\n' "$*"; exit 1; }
@@ -197,7 +212,7 @@ LAUNCH_OUT="$LOG.launch"
 # Runs the app's console, keeping a copy of its output to tell a failed launch from an app that ended.
 console() {
   : > "$LAUNCH_OUT"
-  (set -o pipefail; "$@" 2>&1 | tee "$LAUNCH_OUT")
+  (set -o pipefail; "$@" 2>&1 | tee "$LAUNCH_OUT" | tee -a "$CONSOLE_LOG")
 }
 
 trap 'status stopped; printf "\n\033[33m■ Stopped\033[0m\n"; exit 130' INT TERM
@@ -212,8 +227,8 @@ if [ "$KIND" = simulator ]; then
   step "Booting simulator"
   xcrun simctl bootstatus "$UDID" -b > /dev/null || fail "Could not boot the simulator"
   if [ "$OPEN_SIM" = 1 ]; then
-    # Orca's emulator pane when this runs in an Orca terminal; else Simulator.app if installed.
-    if command -v orca > /dev/null && orca emulator attach "$UDID" --json > /dev/null 2>&1; then
+    # Orca's emulator pane, in the run's worktree (else Orca picks the active one); else Simulator.app.
+    if command -v orca > /dev/null && attach_pane "$UDID"; then
       printf "  Simulator shown in Orca's emulator pane\n"
     else
       open -g -b com.apple.iphonesimulator --args -CurrentDeviceUDID "$UDID" 2> /dev/null || true
@@ -249,16 +264,28 @@ if [ "$KIND" = simulator ]; then
   step "Launching (Stop in Mobile Launchpad ends the app)"
   touch "$MARK"
   status running
-  # The console ends with an error too when the app is closed or replaced by another launch:
-  # it only failed to launch if simctl never printed the app's pid.
-  console xcrun simctl launch --console --terminate-running-process "$UDID" "$BUNDLE_ID" \
-    || grep -q "$BUNDLE_ID: [0-9]" "$LAUNCH_OUT" || fail "Could not launch the app"
+  : > "$CONSOLE_LOG"
+  # simctl --console captures stdout/stderr; the unified log stream captures os_log messages.
+  xcrun simctl spawn "$UDID" log stream --style compact --level debug \
+    --predicate "process == \"$EXECUTABLE\"" >> "$CONSOLE_LOG" 2>&1 &
+  LOG_STREAM_PID=$!
+  LAUNCH_STATUS=0
+  console xcrun simctl launch --console --terminate-running-process "$UDID" "$BUNDLE_ID" || LAUNCH_STATUS=$?
+  kill "$LOG_STREAM_PID" 2> /dev/null || true
+  wait "$LOG_STREAM_PID" 2> /dev/null || true
+  if [ "$LAUNCH_STATUS" -ne 0 ] && ! grep -q "$BUNDLE_ID: [0-9]" "$LAUNCH_OUT"; then
+    fail "Could not launch the app"
+  fi
 else
   xcrun devicectl device install app --device "$UDID" "$APP" || fail "Could not install on the device"
   status launching
   step "Launching (Stop in Mobile Launchpad ends the app)"
   touch "$MARK"
   status running
+  : > "$CONSOLE_LOG"
+  # devicectl only bridges stdout/stderr: like Xcode, ask the app to mirror its os_log/Logger
+  # messages to stderr (devicectl passes DEVICECTL_CHILD_* to the app without the prefix).
+  export DEVICECTL_CHILD_OS_ACTIVITY_DT_MODE=YES
   # The console ends with an error too when the app is closed on the iPhone or another worktree
   # launches it: it only failed to launch if devicectl never said it launched it.
   console xcrun devicectl device process launch --device "$UDID" --terminate-existing --console "$BUNDLE_ID" \

@@ -43,8 +43,9 @@ the run shows up in Orca's panel and status bar, and this command reports how it
 
 Commands:
   run        Build, install and launch. Exits once the app is running (or the run failed).
-  status     The worktree's current run.
-  stop       Stop the worktree's run: the build, or the app it launched.
+  status     The worktree's runs (iOS and Android run side by side; --ios or --android for one).
+  stop       Stop the worktree's runs, or with --ios or --android only that one: the build, or the
+             app it launched.
   devices    List the simulators, emulators and phones you can run on.
 
 Options for run:

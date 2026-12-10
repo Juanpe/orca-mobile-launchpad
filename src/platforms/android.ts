@@ -92,6 +92,17 @@ async function adb(args: string[], timeoutMs = 10_000): Promise<string> {
   return (await exec(adbPath(), args, { timeoutMs })).stdout
 }
 
+/** The serial (`emulator-5554`) of the running emulator whose AVD is `avd`, if it is running. */
+export async function emulatorSerial(avd: string): Promise<string | undefined> {
+  if (!existsSync(adbPath())) return undefined
+  for (const entry of parseAdbDevices(await adb(['devices', '-l']).catch(() => ''))) {
+    if (!entry.serial.startsWith('emulator-') || entry.state !== 'device') continue
+    const name = (await adb(['-s', entry.serial, 'emu', 'avd', 'name']).catch(() => '')).split('\n')[0]!.trim()
+    if (name === avd) return entry.serial
+  }
+  return undefined
+}
+
 /** Emulators (running or not) and phones, with what the destination picker shows. */
 export async function listAndroidDevices(): Promise<{ devices: Device[]; error?: string }> {
   if (!existsSync(adbPath())) return { devices: [] } // no SDK: no Android destinations, no error
@@ -142,6 +153,9 @@ export type AndroidRunRequest = {
   destination: Destination
   statusFile: string
   logFile: string
+  consoleFile: string
+  /** The worktree whose emulator pane shows the device. */
+  worktreePath: string
   openEmulatorPane: boolean
 }
 
@@ -157,7 +171,9 @@ export async function startAndroidRun(request: AndroidRunRequest, outFile: strin
     request.openEmulatorPane ? '1' : '0',
     request.logFile,
     sdkDir(),
-    javaHome()
+    javaHome(),
+    request.consoleFile,
+    request.worktreePath
   ]
   return spawnRunner(script, args, request.projectPath, outFile)
 }
@@ -175,6 +191,8 @@ set -o pipefail
 STATUS="$1"; KIND="$2"; TARGET="$3"; PROJECT="$4"; MODULE="$5"; VARIANT="$6"; OPEN_PANE="$7"; LOG="$8"; SDK="$9"
 shift 9
 JDK="$1"
+CONSOLE_LOG="$2"; [ -n "$CONSOLE_LOG" ] || CONSOLE_LOG=/dev/null
+WORKTREE="$3"
 : > "$LOG"
 export ANDROID_HOME="$SDK"
 STUDIO_JDK="/Applications/Android Studio.app/Contents/jbr/Contents/Home"
@@ -189,6 +207,9 @@ PKG=""
 status() { printf '%s\n' "$*" > "$STATUS"; }
 step() { printf '\n\033[1;36m▸ %s\033[0m\n' "$*"; printf '▸ %s\n' "$*" >> "$LOG"; }
 fail() { printf '✗ %s\n' "$*" >> "$LOG"; status "failed:$*"; printf '\n\033[1;31m✗ %s\033[0m\n' "$*"; exit 1; }
+# Shows the device in the run's worktree's emulator pane: without --worktree Orca would put it in
+# whichever worktree is active, as the runner is not in an Orca terminal.
+attach_pane() { if [ -n "$WORKTREE" ]; then orca emulator attach "$1" --worktree "path:$WORKTREE" > /dev/null 2>&1; else orca emulator attach "$1" > /dev/null 2>&1; fi; }
 stop_app() { if [ -n "$PKG" ] && [ -n "$SERIAL" ]; then "$ADB" -s "$SERIAL" shell am force-stop "$PKG" > /dev/null 2>&1; fi; }
 trap 'stop_app; status stopped; printf "\n\033[33m■ Stopped\033[0m\n"; exit 130' INT TERM
 
@@ -209,7 +230,7 @@ if [ "$KIND" = "simulator" ]; then
   if [ -z "$SERIAL" ]; then
     step "Starting emulator $TARGET"
     # Orca's emulator pane starts it when it can; otherwise start it ourselves.
-    if [ "$OPEN_PANE" = "1" ] && command -v orca > /dev/null 2>&1; then orca emulator attach "$TARGET" > /dev/null 2>&1; fi
+    if [ "$OPEN_PANE" = "1" ] && command -v orca > /dev/null 2>&1; then attach_pane "$TARGET"; fi
     for i in $(seq 1 20); do SERIAL="$(emulator_serial)"; [ -n "$SERIAL" ] && break; sleep 1; done
     if [ -z "$SERIAL" ]; then
       nohup "$SDK/emulator/emulator" -avd "$TARGET" > /dev/null 2>&1 &
@@ -223,7 +244,7 @@ if [ "$KIND" = "simulator" ]; then
     sleep 1
   done
   [ "$("$ADB" -s "$SERIAL" shell getprop sys.boot_completed 2> /dev/null | tr -d '\r')" = "1" ] || fail "$TARGET did not finish booting"
-  if [ "$OPEN_PANE" = "1" ] && command -v orca > /dev/null 2>&1; then orca emulator attach "$SERIAL" > /dev/null 2>&1; fi
+  if [ "$OPEN_PANE" = "1" ] && command -v orca > /dev/null 2>&1; then attach_pane "$SERIAL"; fi
 else
   SERIAL="$TARGET"
   STATE="$("$ADB" -s "$SERIAL" get-state 2>&1 | tr -d '\r')"
@@ -279,7 +300,10 @@ for i in $(seq 1 20); do
 done
 status running
 if [ -n "$APP_PID" ]; then
-  "$ADB" -s "$SERIAL" logcat -v color --pid="$APP_PID" &
+  : > "$CONSOLE_LOG"
+  # Process substitution keeps $! on adb itself (with a pipe it would be tee, and killing tee
+  # would leave logcat running): the Logs tab gets a copy of what the run's terminal shows.
+  "$ADB" -s "$SERIAL" logcat -v color --pid="$APP_PID" > >(tee -a "$CONSOLE_LOG") &
   LOGCAT=$!
   while "$ADB" -s "$SERIAL" shell pidof "$PKG" > /dev/null 2>&1; do sleep 2; done
   kill "$LOGCAT" 2> /dev/null

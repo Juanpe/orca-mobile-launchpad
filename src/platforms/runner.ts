@@ -1,6 +1,6 @@
 // What every platform's run shares: the work folder, starting a runner script apart from any
 // terminal, following its output, and stopping it.
-import { spawn } from 'node:child_process'
+import { execFile, spawn } from 'node:child_process'
 import { closeSync, openSync } from 'node:fs'
 import { chmod, mkdir, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -87,4 +87,31 @@ export function isAlive(pid: number): boolean {
   } catch (e) {
     return (e as NodeJS.ErrnoException).code === 'EPERM'
   }
+}
+
+/**
+ * Stops every runner still writing to `statusFile`, including those the worker lost track of (a
+ * reload that could not restore its runs), and waits for them to end: two runners of one worktree
+ * share its output and status files and would talk over each other.
+ */
+export async function stopRunnersOf(statusFile: string, timeoutMs = 3000): Promise<void> {
+  const pattern = `/[a-z]+-run\\.sh ${statusFile.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}( |$)`
+  const out = await new Promise<string>((resolve) =>
+    execFile('pgrep', ['-f', pattern], (_e, stdout) => resolve(String(stdout ?? '')))
+  )
+  const groups = new Set<number>()
+  for (const line of out.split('\n')) {
+    const pid = Number(line.trim())
+    if (pid > 0 && pid !== process.pid) {
+      try {
+        process.kill(-pid, 0)
+        groups.add(pid)
+      } catch {
+        // Not a group leader (a runner's subshell): its leader is listed too.
+      }
+    }
+  }
+  for (const pid of groups) stopProcessGroup(pid)
+  const deadline = Date.now() + timeoutMs
+  while ([...groups].some(isAlive) && Date.now() < deadline) await new Promise((r) => setTimeout(r, 100))
 }

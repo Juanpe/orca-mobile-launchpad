@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "mobile-launchpad",
   "name": "Mobile Launchpad",
-  "version": "0.8.1",
+  "version": "0.9.0",
   "description": "Build & Run the active worktree's iOS or Android app on a simulator, emulator or phone (cable or Wi-Fi), from Orca's status bar.",
   "license": "MIT",
   "engines": {
@@ -77,6 +77,11 @@
     "alt": "Mobile Launchpad's panel building one worktree's app while two other worktrees run, next to the tagline: Build & Run. Any worktree. Any phone."
   },
   "screenshots": [
+    {
+      "path": "assets/screenshot-parallel.png",
+      "alt": "The panel running a worktree's Android app on a Pixel emulator while its iOS app builds on the other tab, at 51%.",
+      "caption": "iOS and Android side by side"
+    },
     {
       "path": "assets/screenshot-building.png",
       "alt": "The panel building the active worktree's iOS app on an iPhone over cable, step 2 of 4, while two other worktrees run on their own devices.",

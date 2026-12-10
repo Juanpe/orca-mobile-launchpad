@@ -43,8 +43,14 @@ const OTHERS: OtherRun[] = [
   }
 ]
 
-function showcase(state: LaunchpadState, pickerOpen: boolean, tab: 'simulators' | 'devices' = 'simulators') {
-  const android = state.projects.find((p) => p.path === state.config.project)?.platform === 'android'
+/** A scenario's panel; `platformRuns` defaults to the selected platform's `run`. */
+function showcase(
+  scenario: Omit<LaunchpadState, 'platformRuns'> & Partial<Pick<LaunchpadState, 'platformRuns'>>,
+  pickerOpen: boolean,
+  tab: 'simulators' | 'devices' = 'simulators'
+) {
+  const android = scenario.projects.find((p) => p.path === scenario.config.project)?.platform === 'android'
+  const state: LaunchpadState = { ...scenario, platformRuns: scenario.platformRuns ?? (scenario.run.phase === 'idle' ? {} : { [android ? 'android' : 'ios']: scenario.run }) }
   return {
     requests: {
       'state.get': state,
@@ -66,7 +72,40 @@ const iosConfig = {
   destination: { platform: 'ios', kind: 'device', udid: 'D1', name: 'Alex’s iPhone 18 Pro' }
 } as const
 
+// ── Video: one build of latte-art, frame by frame, for the launch card video ─────────────────────
+// `video00` is the idle card; then a run t seconds in, every 2s, until the app launches.
+
+function videoRun(t: number): LaunchpadState['run'] {
+  const base = { platform: 'ios', scheme: 'Brewlog', destinationName: 'Alex’s iPhone 18 Pro', startedAt: now - t * 1000, terminalId: 't-1' } as const
+  const phase = (name: 'preparing' | 'building' | 'installing' | 'launching' | 'running', from: number) =>
+    ({ ...base, phase: name, phaseStartedAt: now - (t - from) * 1000, estimatedBuildMs: 36_000 }) as LaunchpadState['run']
+  if (t < 4) return phase('preparing', 0)
+  if (t < 40) return phase('building', 4)
+  if (t < 44) return phase('installing', 40)
+  if (t < 47) return phase('launching', 44)
+  return phase('running', 47)
+}
+
+const VIDEO_TIMES = [-1, ...Array.from({ length: 25 }, (_, i) => i * 2)]
+const videoFrames = Object.fromEntries(
+  VIDEO_TIMES.map((t, i) => [
+    `video${String(i).padStart(2, '0')}`,
+    showcase(
+      {
+        workspace: latteArt,
+        projects: [IOS_PROJECT, ANDROID_PROJECT],
+        config: iosConfig,
+        run: t < 0 ? { phase: 'idle' } : videoRun(t),
+        otherRuns: [],
+        canNavigate: true
+      },
+      false
+    )
+  ])
+)
+
 export default defineCheck({
+  ...videoFrames,
   showcaseBuilding: showcase(
     {
       workspace: latteArt,
@@ -74,6 +113,22 @@ export default defineCheck({
       config: iosConfig,
       run: { phase: 'building', platform: 'ios', scheme: 'Brewlog', destinationName: 'Alex’s iPhone 18 Pro', startedAt: now - 52_000, phaseStartedAt: now - 47_000, estimatedBuildMs: 90_000, terminalId: 't-1' },
       otherRuns: OTHERS,
+      canNavigate: true
+    },
+    false
+  ),
+  // 0.9.0: iOS builds on its tab while the Android app runs, with its logs and emulator a tap away.
+  showcaseParallel: showcase(
+    {
+      workspace: latteArt,
+      projects: [IOS_PROJECT, ANDROID_PROJECT],
+      config: { project: ANDROID_PROJECT.path, scheme: ':app', configuration: 'debug', destination: { platform: 'android', kind: 'simulator', udid: 'Pixel_10_Pro', name: 'Pixel 10 Pro' } },
+      run: { phase: 'running', platform: 'android', scheme: 'Brewlog', destinationName: 'Pixel 10 Pro', startedAt: now - 3 * 60_000, phaseStartedAt: now - 2 * 60_000, terminalId: 't-1', consolePath: '/tmp/console.log' },
+      platformRuns: {
+        android: { phase: 'running', platform: 'android', scheme: 'Brewlog', destinationName: 'Pixel 10 Pro', startedAt: now - 3 * 60_000, phaseStartedAt: now - 2 * 60_000, terminalId: 't-1', consolePath: '/tmp/console.log' },
+        ios: { phase: 'building', platform: 'ios', scheme: 'Brewlog', destinationName: 'Alex’s iPhone 18 Pro', startedAt: now - 40_000, phaseStartedAt: now - 36_000, estimatedBuildMs: 60_000, terminalId: 't-2' }
+      },
+      otherRuns: [],
       canNavigate: true
     },
     false

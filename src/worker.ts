@@ -19,10 +19,11 @@ import {
   listDevices,
   listTargets,
   platformOf,
+  showDevice,
   startRun,
   summarizeCrashFile
 } from './platforms'
-import { followCommand, isAlive, stopProcessGroup, workDir } from './platforms/runner'
+import { followCommand, isAlive, stopProcessGroup, stopRunnersOf, workDir } from './platforms/runner'
 import { extractBuildErrors, logTail } from './platforms/ios-parse'
 import {
   isActive,
@@ -31,6 +32,8 @@ import {
   type Device,
   type LaunchpadState,
   type OtherRun,
+  type PlatformChoice,
+  type PlatformRuns,
   type ProjectRef,
   type RunPhase,
   type RunState,
@@ -71,18 +74,38 @@ export function deactivate(): void {
 export default function activate(orca: OrcaWorkerApi): void {
   let focused: WorkspaceInfo | null = null
   let focusedProjects: ProjectRef[] = []
-  const runs = new Map<string, RunState>() // by workspace path
+  // A worktree runs its iOS and its Android app side by side: runs are keyed by both (`runKey`).
+  const runs = new Map<string, RunState>()
   const runWorkspaces = new Map<string, WorkspaceInfo>() // the worktree each run belongs to
   const pollers = new Map<string, ReturnType<typeof setInterval>>()
+  const PLATFORMS: Platform[] = ['ios', 'android']
+  const runKey = (path: string, platform: Platform) => `${platform}:${path}`
+  /** A worktree's runs, by platform. */
+  function runsAt(path: string): PlatformRuns {
+    const out: PlatformRuns = {}
+    for (const platform of PLATFORMS) {
+      const run = runs.get(runKey(path, platform))
+      if (run) out[platform] = run
+    }
+    return out
+  }
+  /** The platform of the worktree's selected project. */
+  async function selectedPlatform(path: string, projects?: ProjectRef[]): Promise<Platform> {
+    const { project } = await readConfig(path)
+    return project ? platformOf(project, projects) : projects?.[0]?.platform ?? 'ios'
+  }
   const schemeCache = new Map<string, { schemes: string[]; appSchemes: string[] }>()
   let spinTimer: ReturnType<typeof setInterval> | undefined
   let spinFrame = 0
   let spinBackoff = 0
 
   const configKey = (path: string) => `config:${path}`
-  const fileFor = async (path: string, kind: 'status' | 'build' | 'out') =>
-    join(await workDir(), `${kind}-${createHash('sha1').update(path).digest('hex').slice(0, 12)}.${kind === 'status' ? 'txt' : 'log'}`)
-  const buildTimeKey = (path: string) => `buildMs:${path}`
+  /** A run's files. iOS keeps the names from before runs were per platform, so do older runs. */
+  const fileFor = async (path: string, kind: 'status' | 'build' | 'out' | 'console', platform: Platform | 'legacy') =>
+    join(await workDir(), `${kind}-${createHash('sha1').update(platform === 'android' ? `${path}#android` : path).digest('hex').slice(0, 12)}.${kind === 'status' ? 'txt' : 'log'}`)
+  const statusFileOf = async (path: string, run: RunState) => run.statusPath ?? (await fileFor(path, 'status', 'legacy'))
+  const buildTimeKey = (path: string, platform: Platform) => (platform === 'android' ? `buildMs:${path}#android` : `buildMs:${path}`)
+  const consoleOutputPath = (run: RunState) => run.consolePath ?? run.outPath
   /** The device the latest run of the platform used, in any worktree. */
   const lastDestinationKey = (platform: Platform) => `lastDestination:${platform}`
   async function lastDestination(platform: Platform): Promise<Destination | undefined> {
@@ -125,9 +148,10 @@ export default function activate(orca: OrcaWorkerApi): void {
   function otherRuns(): OtherRun[] {
     const now = Date.now()
     const out: OtherRun[] = []
-    for (const [path, run] of runs) {
-      const workspace = runWorkspaces.get(path)
-      if (!workspace || path === focused?.path) continue
+    for (const [key, run] of runs) {
+      const workspace = runWorkspaces.get(key)
+      // The focused worktree's runs show in its own card, one per platform tab.
+      if (!workspace || workspace.path === focused?.path) continue
       const recentBadEnd = (run.phase === 'failed' || run.phase === 'crashed') && now - (run.finishedAt ?? 0) < RECENT_MS
       if (isActive(run.phase) || run.phase === 'running' || recentBadEnd) out.push({ workspace, run })
     }
@@ -141,6 +165,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         projects: [],
         config: DEFAULT_CONFIG,
         run: { phase: 'idle' as const },
+        platformRuns: {},
         otherRuns: otherRuns(),
         canNavigate: canNavigate()
       })
@@ -149,11 +174,13 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (!config.project || !focusedProjects.some((p) => p.path === config.project)) {
       if (focusedProjects[0]) config = await writeConfig(focused.path, { project: focusedProjects[0].path, scheme: undefined })
     }
+    const platform = config.project ? platformOf(config.project, focusedProjects) : focusedProjects[0]?.platform ?? 'ios'
     return toJson({
       workspace: focused,
       projects: focusedProjects,
       config,
-      run: runs.get(focused.path) ?? { phase: 'idle' },
+      run: runs.get(runKey(focused.path, platform)) ?? { phase: 'idle' },
+      platformRuns: runsAt(focused.path),
       otherRuns: otherRuns(),
       canNavigate: canNavigate()
     })
@@ -232,6 +259,14 @@ export default function activate(orca: OrcaWorkerApi): void {
     } else {
       item = { text: `${scheme ?? 'Run'} · ${target}`, icon: 'rocket', tone: 'neutral', tooltip: `Build & Run ${s.workspace.name} on ${target}` }
     }
+    // The worktree's other platform, building or running alongside.
+    const selected = platformOf(s.config.project, s.projects)
+    for (const [platform, other] of Object.entries(s.platformRuns) as [Platform, RunState][]) {
+      if (platform === selected || !(isActive(other.phase) || other.phase === 'running')) continue
+      const name = platform === 'ios' ? 'iOS' : 'Android'
+      item.text = `${item.text}  ·  ${name} ${isActive(other.phase) ? `${SPINNER[spinFrame]} ${progressOf(other, Date.now())}%` : 'running'}`
+      item.tooltip = `${item.tooltip}\n${name}: ${other.scheme} → ${other.destinationName} (${other.phase})`
+    }
     if (elsewhereText) {
       item.text = `${item.text}  ·  ${elsewhereText}`
       item.tooltip = `${item.tooltip}\nAlso: ${s.otherRuns.map((o) => `${o.run.scheme} · ${o.workspace.name}`).join(', ')}`
@@ -254,6 +289,8 @@ export default function activate(orca: OrcaWorkerApi): void {
     })
     if (next?.path !== focused?.path) {
       focusedProjects = next ? await findProjects(next.path) : []
+      // Read every project's schemes ahead: switching platform then shows them at once.
+      for (const project of focusedProjects) void schemesFor(project.path).catch(() => undefined)
     }
     focused = next // name and branch may change while the path stays
     await publish()
@@ -265,27 +302,51 @@ export default function activate(orca: OrcaWorkerApi): void {
     return focused
   }
 
-  async function schemesFor(project: string, refresh = false): Promise<{ schemes: string[]; appSchemes: string[] }> {
-    if (!refresh && schemeCache.has(project)) return schemeCache.get(project)!
-    const entry = await listTargets(platformOf(project), project)
-    schemeCache.set(project, entry)
-    return entry
+  // Reading an Xcode workspace's schemes takes seconds (`xcodebuild -list` resolves packages):
+  // they are kept in storage, so a restarted worker answers at once and reads them again behind.
+  const schemesKey = (project: string) => `schemes:${project}`
+  const schemeReads = new Map<string, Promise<{ schemes: string[]; appSchemes: string[] }>>()
+  function readSchemes(project: string): Promise<{ schemes: string[]; appSchemes: string[] }> {
+    let read = schemeReads.get(project)
+    if (!read) {
+      read = listTargets(platformOf(project), project)
+        .then(async (entry) => {
+          schemeCache.set(project, entry)
+          await orca.storage.set(schemesKey(project), toJson(entry)).catch(() => undefined)
+          return entry
+        })
+        .finally(() => schemeReads.delete(project))
+      schemeReads.set(project, read)
+    }
+    return read
   }
 
-  function setRun(path: string, run: RunState): void {
-    runs.set(path, toJson(run))
-    if (!isActive(run.phase) && run.phase !== 'running') stopPolling(path)
+  async function schemesFor(project: string, refresh = false): Promise<{ schemes: string[]; appSchemes: string[] }> {
+    if (refresh) return readSchemes(project)
+    if (schemeCache.has(project)) return schemeCache.get(project)!
+    const stored = (await orca.storage.get(schemesKey(project)).catch(() => null)) as { schemes: string[]; appSchemes: string[] } | null
+    if (stored?.schemes) {
+      schemeCache.set(project, stored)
+      void readSchemes(project).catch(() => undefined) // once per worker: picks up schemes added since
+      return stored
+    }
+    return readSchemes(project)
+  }
+
+  function setRun(key: string, run: RunState): void {
+    runs.set(key, toJson(run))
+    if (!isActive(run.phase) && run.phase !== 'running') stopPolling(key)
     saveRuns()
-    settleWaiters(path, run)
+    settleWaiters(key, run)
   }
 
   // Runs outlive the worker (a reinstall, a reload): keep them in storage to pick them up again.
   const RUNS_KEY = 'runs'
   let saving: Promise<unknown> = Promise.resolve()
   function saveRuns(): void {
-    const entries = [...runs].flatMap(([path, run]) => {
-      const workspace = runWorkspaces.get(path)
-      return workspace ? [{ path, run, workspace }] : []
+    const entries = [...runs].flatMap(([key, run]) => {
+      const workspace = runWorkspaces.get(key)
+      return workspace ? [{ path: workspace.path, run, workspace }] : []
     })
     saving = saving.then(() => orca.storage.set(RUNS_KEY, toJson(entries))).catch((e) => orca.log(`save runs: ${(e as Error).message}`))
   }
@@ -294,16 +355,17 @@ export default function activate(orca: OrcaWorkerApi): void {
   async function restoreRuns(): Promise<void> {
     const stored = (await orca.storage.get(RUNS_KEY).catch(() => null)) as { path: string; run: RunState; workspace: WorkspaceInfo }[] | null
     for (const { path, run: saved, workspace } of stored ?? []) {
-      if (runs.has(path)) continue
       // Runs saved before 0.7.2 lack their platform: the worktree's chosen project tells it.
       const project = saved.platform ? undefined : (await readConfig(path)).project
       const run: RunState = project ? { ...saved, platform: platformOf(project) } : saved
-      runWorkspaces.set(path, workspace)
-      const statusFile = await fileFor(path, 'status')
+      const key = runKey(path, run.platform ?? 'ios')
+      if (runs.has(key)) continue
+      runWorkspaces.set(key, workspace)
+      const statusFile = await statusFileOf(path, run)
       const ongoing = isActive(run.phase) || run.phase === 'running'
       if (ongoing && run.pid && isAlive(run.pid)) {
-        runs.set(path, run)
-        startPolling(workspace, statusFile)
+        runs.set(key, run)
+        startPolling(key, workspace, statusFile)
         continue
       }
       if (ongoing) {
@@ -311,17 +373,17 @@ export default function activate(orca: OrcaWorkerApi): void {
         const raw = (await readFile(statusFile, 'utf8').catch(() => '')).trim()
         const word = raw.split(':')[0] as RunPhase
         const ended = ['failed', 'exited', 'crashed', 'stopped'].includes(word) ? word : 'stopped'
-        runs.set(path, { ...run, phase: ended, finishedAt: run.finishedAt ?? Date.now() })
+        runs.set(key, { ...run, phase: ended, finishedAt: run.finishedAt ?? Date.now() })
       } else {
-        runs.set(path, run)
+        runs.set(key, run)
       }
     }
     saveRuns()
   }
 
-  function stopPolling(path: string): void {
-    cancel(pollers.get(path))
-    pollers.delete(path)
+  function stopPolling(key: string): void {
+    cancel(pollers.get(key))
+    pollers.delete(key)
   }
 
   /** What the panel shows after a failed build: the errors and the end of the log. */
@@ -341,19 +403,19 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   }
 
-  function startPolling(workspace: WorkspaceInfo, statusFile: string): void {
-    stopPolling(workspace.path)
+  function startPolling(key: string, workspace: WorkspaceInfo, statusFile: string): void {
+    stopPolling(key)
     let ticks = 0
     let last = ''
     const timer = every(POLL_MS, async () => {
       ticks++
-      const run = runs.get(workspace.path)
-      if (!run) return stopPolling(workspace.path)
+      const run = runs.get(key)
+      if (!run) return stopPolling(key)
       const raw = (await readFile(statusFile, 'utf8').catch(() => '')).trim()
       // A runner killed outside Mobile Launchpad (say SIGKILL) never writes its last phase.
       if (ticks % 3 === 0 && run.pid && !isAlive(run.pid) && raw === last) {
         if (isActive(run.phase) || run.phase === 'running') {
-          setRun(workspace.path, { ...run, phase: 'stopped', finishedAt: Date.now() })
+          setRun(key, { ...run, phase: 'stopped', finishedAt: Date.now() })
           await publish()
         }
         return
@@ -366,12 +428,12 @@ export default function activate(orca: OrcaWorkerApi): void {
       const now = Date.now()
       const finished = phase === 'failed' || phase === 'exited' || phase === 'stopped' || phase === 'crashed'
       if (run.phase === 'building' && phase !== 'building' && phase !== 'failed' && run.phaseStartedAt) {
-        await orca.storage.set(buildTimeKey(workspace.path), now - run.phaseStartedAt)
+        await orca.storage.set(buildTimeKey(workspace.path, run.platform ?? 'ios'), now - run.phaseStartedAt)
       }
       let extra: Partial<RunState> = {}
       if (phase === 'failed' && run.logPath) extra = await failureDetails(run.logPath)
       if (phase === 'crashed' && detail) extra = await crashDetails(detail)
-      setRun(workspace.path, {
+      setRun(key, {
         ...run,
         phase,
         message: phase === 'crashed' ? undefined : detail,
@@ -388,58 +450,72 @@ export default function activate(orca: OrcaWorkerApi): void {
       }
       await publish()
     })
-    pollers.set(workspace.path, timer)
+    pollers.set(key, timer)
   }
 
   async function notify(body: string, title: string): Promise<void> {
     await orca.host.call('notifications.show', { title: `Mobile Launchpad · ${title}`, body }).catch(() => undefined)
   }
 
-  /** Ends a worktree's run (its whole process group) and closes the terminal that follows it. */
-  async function endRun(path: string): Promise<void> {
-    const run = runs.get(path)
+  /** Ends a run (its whole process group) and closes the terminals that follow it. */
+  async function endRun(key: string): Promise<void> {
+    const run = runs.get(key)
     if (run?.pid) stopProcessGroup(run.pid)
     if (run?.terminalId) {
       await orca.host.call('terminal.close', { terminalId: run.terminalId }).catch(() => undefined)
     }
+    if (run?.consoleTerminalId && run.consoleTerminalId !== run.terminalId) {
+      await orca.host.call('terminal.close', { terminalId: run.consoleTerminalId }).catch(() => undefined)
+    }
   }
 
   /** A terminal in the run's worktree that follows its output; made again if it was closed. */
-  async function showRunTerminal(path: string): Promise<boolean> {
-    const run = runs.get(path)
-    const workspace = runWorkspaces.get(path)
-    if (!run?.outPath || !workspace) return false
-    const open = run.terminalId
+  async function showRunTerminal(key: string, appConsole = false): Promise<boolean> {
+    const run = runs.get(key)
+    const workspace = runWorkspaces.get(key)
+    const outputPath = appConsole ? (run && consoleOutputPath(run)) : run?.outPath
+    if (!run || !outputPath || !workspace) return false
+    const currentTerminalId = appConsole ? run.consoleTerminalId : run.terminalId
+    const open = currentTerminalId
       ? await orca.host
           .call('terminal.list', { workspaceId: workspace.id })
-          .then((r) => r.terminals.some((t) => t.id === run.terminalId))
+          .then((r) => r.terminals.some((t) => t.id === currentTerminalId))
           .catch(() => false)
       : false
-    let terminalId = run.terminalId
+    let terminalId = currentTerminalId
     if (!open) {
       terminalId = (
         await orca.host.call('terminal.create', {
           workspaceId: workspace.id,
-          title: `▶ ${run.scheme}`,
-          command: await followCommand(run.outPath, run.pid ?? 0)
+          title: appConsole ? `Logs · ${run.scheme}` : runTerminalTitle(run.scheme ?? '', run.platform),
+          command: await followCommand(outputPath, run.pid ?? 0)
         })
       ).terminalId
-      setRun(path, { ...run, terminalId })
+      setRun(key, appConsole ? { ...run, consoleTerminalId: terminalId } : { ...run, terminalId })
     }
     return (await orca.host.call('terminal.focus', { terminalId: terminalId! })).focused
   }
 
   type Overrides = { destination?: Device; scheme?: string; configuration?: string; platform?: Platform }
 
-  /** Makes `project` the worktree's project; scheme, variant and destination start over when the
-   *  platform changes. */
+  /** Makes `project` the worktree's project. Another project of the same platform keeps the variant
+   *  and destination; switching platform puts the current choices aside and brings back those the
+   *  worktree last made for the other one (or its defaults). */
   async function switchProject(path: string, project: ProjectRef): Promise<WorkspaceConfig> {
     const current = await readConfig(path)
-    const samePlatform = platformOf(current.project) === project.platform && !!current.project
+    const from = current.project ? platformOf(current.project) : undefined
+    if (from === project.platform) return writeConfig(path, { project: project.path, scheme: undefined })
+    const kept: PlatformChoice = { project: current.project, scheme: current.scheme, configuration: current.configuration, destination: current.destination }
+    const byPlatform = { ...current.byPlatform, ...(from ? { [from]: kept } : {}) }
+    const back = byPlatform[project.platform]
+    delete byPlatform[project.platform]
     return writeConfig(path, {
       project: project.path,
-      scheme: undefined,
-      ...(samePlatform ? {} : { configuration: DEFAULT_CONFIGURATION[project.platform], destination: undefined })
+      // A scheme or module belongs to its project; the variant and device suit any of the platform's.
+      scheme: back?.project === project.path ? back.scheme : undefined,
+      configuration: back?.configuration ?? DEFAULT_CONFIGURATION[project.platform],
+      destination: back?.destination,
+      byPlatform
     })
   }
 
@@ -493,47 +569,57 @@ export default function activate(orca: OrcaWorkerApi): void {
   /** Builds and runs a worktree's app: the panel's Build & Run, the status bar and `launchpad run`. */
   async function launch(workspace: WorkspaceInfo, projects: ProjectRef[], overrides: Overrides = {}): Promise<RunState> {
     const config = await runConfig(workspace, projects, overrides)
+    const platform = platformOf(config.project, projects)
+    const key = runKey(workspace.path, platform)
     await orca.storage.set(lastDestinationKey(config.destination!.platform), toJson(config.destination!))
-    const previous = runs.get(workspace.path)
-    if (previous) settleWaiters(workspace.path, { ...previous, phase: 'stopped', message: 'A new run replaced it' })
-    await endRun(workspace.path)
-    const statusFile = await fileFor(workspace.path, 'status')
-    const logFile = await fileFor(workspace.path, 'build')
-    const outFile = await fileFor(workspace.path, 'out')
+    // Only this platform's run is replaced: the worktree's other app keeps building or running.
+    const previous = runs.get(key)
+    if (previous) settleWaiters(key, { ...previous, phase: 'stopped', message: 'A new run replaced it' })
+    await endRun(key)
+    const statusFile = await fileFor(workspace.path, 'status', platform)
+    await stopRunnersOf(statusFile)
+    const logFile = await fileFor(workspace.path, 'build', platform)
+    const outFile = await fileFor(workspace.path, 'out', platform)
+    const consoleFile = await fileFor(workspace.path, 'console', platform)
+    await writeFile(consoleFile, '', 'utf8')
     await writeFile(statusFile, 'preparing\n', 'utf8')
-    const estimate = await orca.storage.get(buildTimeKey(workspace.path))
+    const estimate = await orca.storage.get(buildTimeKey(workspace.path, platform))
     const pid = await startRun(
       {
-        platform: platformOf(config.project, projects),
+        platform,
         config: { project: config.project!, scheme: config.scheme!, configuration: config.configuration, destination: config.destination! },
         statusFile,
-        logFile
+        logFile,
+        consoleFile,
+        worktreePath: workspace.path
       },
       outFile
     )
     // The terminal only follows the output: closing it does not touch the build.
     const { terminalId } = await orca.host.call('terminal.create', {
       workspaceId: workspace.id,
-      title: `▶ ${displayTarget(config.scheme!)}`,
+      title: runTerminalTitle(displayTarget(config.scheme!), platform),
       command: await followCommand(outFile, pid)
     })
     const now = Date.now()
-    runWorkspaces.set(workspace.path, workspace)
-    setRun(workspace.path, {
+    runWorkspaces.set(key, workspace)
+    setRun(key, {
       phase: 'preparing',
       startedAt: now,
       phaseStartedAt: now,
       estimatedBuildMs: typeof estimate === 'number' ? estimate : undefined,
       logPath: logFile,
       outPath: outFile,
+      consolePath: consoleFile,
+      statusPath: statusFile,
       pid,
       terminalId,
       scheme: displayTarget(config.scheme!, projects.find((p) => p.path === config.project)),
-      platform: platformOf(config.project, projects),
+      platform,
       destinationName: config.destination!.name
     })
-    startPolling(workspace, statusFile)
-    return runs.get(workspace.path)!
+    startPolling(key, workspace, statusFile)
+    return runs.get(key)!
   }
 
   async function runFocused(): Promise<LaunchpadState> {
@@ -542,13 +628,24 @@ export default function activate(orca: OrcaWorkerApi): void {
     return publish()
   }
 
-  async function stopRun(path?: string): Promise<LaunchpadState> {
-    const target = path ?? (await ensureFocused()).path
-    const run = runs.get(target)
-    if (run?.pid) stopProcessGroup(run.pid)
-    // Keep the terminal: it shows how the run ended.
-    if (run && (isActive(run.phase) || run.phase === 'running')) {
-      setRun(target, { ...run, phase: 'stopped', finishedAt: Date.now() })
+  /** Stops the focused worktree's selected platform, or with `path` that worktree's runs (only
+   *  `platform`'s when given). */
+  async function stopRun(path?: string, platform?: Platform): Promise<LaunchpadState> {
+    let target = path
+    let platforms = platform ? [platform] : PLATFORMS
+    if (!target) {
+      const workspace = await ensureFocused()
+      target = workspace.path
+      if (!platform) platforms = [await selectedPlatform(target, focusedProjects)]
+    }
+    for (const p of platforms) {
+      const key = runKey(target, p)
+      const run = runs.get(key)
+      if (run?.pid) stopProcessGroup(run.pid)
+      // Keep the terminal: it shows how the run ended.
+      if (run && (isActive(run.phase) || run.phase === 'running')) {
+        setRun(key, { ...run, phase: 'stopped', finishedAt: Date.now() })
+      }
     }
     return publish()
   }
@@ -612,7 +709,7 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   orca.panels.handle('log.open', async ({ kind }) => {
     const workspace = await ensureFocused()
-    const run = runs.get(workspace.path)
+    const run = runs.get(runKey(workspace.path, await selectedPlatform(workspace.path, focusedProjects)))
     const path = kind === 'crash' ? run?.crashPath : run?.logPath
     if (!path) return { opened: false }
     // Console reads both build logs and .ips crash reports.
@@ -620,13 +717,28 @@ export default function activate(orca: OrcaWorkerApi): void {
     return { opened: true }
   })
 
-  orca.panels.handle('run', () => runFocused())
-  orca.panels.handle('stop', ({ path }) => stopRun(path))
+  orca.panels.handle('device.show', async () => {
+    const workspace = await ensureFocused()
+    const { destination } = await readConfig(workspace.path)
+    if (!destination) throw Object.assign(new Error('Choose a simulator or emulator first'), { code: 'action_failed' })
+    await showDevice(destination, workspace.path).catch((e: Error) => {
+      throw Object.assign(e, { code: 'action_failed' })
+    })
+    return { shown: true }
+  })
 
-  orca.panels.handle('worktree.show', async ({ path, terminal }) => {
-    const workspace = runWorkspaces.get(path)
-    if (!workspace || !canNavigate()) return { shown: false }
-    if (terminal) return { shown: await showRunTerminal(path) }
+  orca.panels.handle('run', () => runFocused())
+  orca.panels.handle('stop', ({ path, platform }) => stopRun(path, platform))
+
+  orca.panels.handle('worktree.show', async ({ path, platform, terminal, console: appConsole }) => {
+    // The platform asked for, else the worktree's latest run.
+    const candidates = (Object.entries(runsAt(path)) as [Platform, RunState][])
+      .filter(([p]) => !platform || p === platform)
+      .sort(([, a], [, b]) => (b.startedAt ?? 0) - (a.startedAt ?? 0))
+    const key = candidates[0] ? runKey(path, candidates[0][0]) : undefined
+    const workspace = key ? runWorkspaces.get(key) : undefined
+    if (!key || !workspace || !canNavigate()) return { shown: false }
+    if (terminal || appConsole) return { shown: await showRunTerminal(key, appConsole) }
     await orca.host.call('workspace.open', { workspaceId: workspace.id })
     return { shown: true }
   })
@@ -634,7 +746,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   // ── The `launchpad` command ─────────────────────────────────────────────────────────────────
   // Requests arrive as files in a private folder; see src/cli.ts.
 
-  const waiters = new Map<string, string[]>() // worktree path → requests waiting for the run's outcome
+  const waiters = new Map<string, string[]>() // run key → requests waiting for the run's outcome
   const ENDINGS: RunPhase[] = ['running', 'exited', 'failed', 'crashed', 'stopped']
   const inboxDir = async () => join(await workDir(), 'requests')
 
@@ -648,10 +760,10 @@ export default function activate(orca: OrcaWorkerApi): void {
     await rename(join(dir, `.${file}`), join(dir, file))
   }
 
-  function settleWaiters(path: string, run: RunState): void {
-    const ids = waiters.get(path)
+  function settleWaiters(key: string, run: RunState): void {
+    const ids = waiters.get(key)
     if (!ids?.length || !ENDINGS.includes(run.phase)) return
-    waiters.delete(path)
+    waiters.delete(key)
     for (const id of ids) {
       void answer(`done-${id}.sh`, {
         PHASE: run.phase,
@@ -733,20 +845,38 @@ export default function activate(orca: OrcaWorkerApi): void {
         return
       }
       const workspace = await worktreeAt(request.cwd ?? '/')
+      const here = runsAt(workspace.path)
       if (request.cmd === 'status') {
-        const run = runs.get(workspace.path) ?? { phase: 'idle' as const }
-        const detail =
-          run.phase === 'failed' ? [run.message, ...(run.errors ?? [])].filter(Boolean).join('\n')
-          : run.phase === 'crashed' ? run.crashTitle
-          : run.scheme ? `${run.scheme} → ${run.destinationName}` : ''
-        await answer(`res-${id}.sh`, { OK: 1, WORKSPACE: workspace.name, PHASE_LABEL: PHASE_WORDS[run.phase], DETAIL: detail })
+        // The platform asked for; else every platform that ran here, or the selected one.
+        const asked: Platform[] = request.platform
+          ? [request.platform]
+          : (Object.keys(here) as Platform[]).length ? (Object.keys(here) as Platform[]) : [await selectedPlatform(workspace.path)]
+        const both = asked.length > 1
+        const lines = asked.map((p) => {
+          const run = here[p] ?? { phase: 'idle' as const }
+          const detail =
+            run.phase === 'failed' ? [run.message, ...(run.errors ?? [])].filter(Boolean).join('\n')
+            : run.phase === 'crashed' ? run.crashTitle
+            : run.scheme ? `${run.scheme} → ${run.destinationName}` : ''
+          return { label: `${both ? `${p === 'ios' ? 'iOS' : 'Android'} ` : ''}${PHASE_WORDS[run.phase]}`, detail }
+        })
+        await answer(`res-${id}.sh`, {
+          OK: 1,
+          WORKSPACE: workspace.name,
+          PHASE_LABEL: lines.map((l) => l.label).join(' · '),
+          DETAIL: lines.map((l) => l.detail).filter(Boolean).join('\n')
+        })
         return
       }
       if (request.cmd === 'stop') {
-        const run = runs.get(workspace.path)
-        const live = !!run && (isActive(run.phase) || run.phase === 'running')
-        await stopRun(workspace.path)
-        await answer(`res-${id}.sh`, { OK: 1, MESSAGE: live ? `Stopped ${run!.scheme} in ${workspace.name}` : `Nothing runs in ${workspace.name}` })
+        const live = (Object.entries(here) as [Platform, RunState][]).filter(
+          ([p, run]) => (!request.platform || p === request.platform) && (isActive(run.phase) || run.phase === 'running')
+        )
+        await stopRun(workspace.path, request.platform)
+        await answer(`res-${id}.sh`, {
+          OK: 1,
+          MESSAGE: live.length ? `Stopped ${live.map(([, run]) => run.scheme).join(' and ')} in ${workspace.name}` : `Nothing runs in ${workspace.name}`
+        })
         return
       }
       const projects = workspace.path === focused?.path ? focusedProjects : await findProjects(workspace.path)
@@ -756,7 +886,8 @@ export default function activate(orca: OrcaWorkerApi): void {
       const wantsDevice = request.device !== undefined || request.simulator !== undefined
       const destination = wantsDevice ? destinationFor((await listDevices()).devices, platform, workspace, request) : undefined
       const run = await launch(workspace, projects, { destination, scheme: request.scheme, configuration: request.configuration, platform })
-      waiters.set(workspace.path, [...(waiters.get(workspace.path) ?? []), id])
+      const key = runKey(workspace.path, run.platform ?? platform)
+      waiters.set(key, [...(waiters.get(key) ?? []), id])
       const config = await readConfig(workspace.path)
       await publish()
       await answer(`res-${id}.sh`, {
@@ -765,7 +896,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         SCHEME: run.scheme,
         CONFIGURATION: config.configuration,
         DESTINATION: run.destinationName,
-        STATUS_FILE: await fileFor(workspace.path, 'status'),
+        STATUS_FILE: run.statusPath,
         OUT_FILE: run.outPath,
         LOG_FILE: run.logPath
       })
@@ -833,6 +964,11 @@ export default function activate(orca: OrcaWorkerApi): void {
 function displayTarget(target: string, project?: ProjectRef): string {
   if (!target.startsWith(':')) return target
   return target === ':app' && project?.name ? project.name : target.slice(1)
+}
+
+/** The run terminal's tab: the scheme, and the platform so iOS and Android runs tell apart. */
+function runTerminalTitle(scheme: string, platform?: Platform): string {
+  return `▶ ${scheme}${platform ? ` · ${platform === 'ios' ? 'iOS' : 'Android'}` : ''}`
 }
 
 /** Answers and posts must be plain JSON: drops keys whose value is `undefined`. */
