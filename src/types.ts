@@ -39,6 +39,13 @@ export type ProjectRef = {
   name?: string
 }
 
+/** Only for the current launch. Never part of WorkspaceConfig or a stored run. */
+export type LaunchOptions = {
+  launchArgs?: string[]
+  env?: [string, string][]
+  extras?: [string, string][]
+}
+
 export type WorkspaceConfig = {
   project?: string
   /** iOS: the Xcode scheme. Android: the app module, such as `:app`. */

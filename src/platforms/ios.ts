@@ -4,7 +4,7 @@ import { readdir, readFile, rm } from 'node:fs/promises'
 import { dirname, join, relative } from 'node:path'
 import { exec } from '../exec'
 import { spawnRunner, workDir, writeScript } from './runner'
-import type { Destination, Device, ProjectRef } from '../types'
+import type { Destination, Device, LaunchOptions, ProjectRef } from '../types'
 import { parseDevicectlDevices, parseSchemes, parseSimctlDevices, schemeBuildsApp } from './ios-parse'
 
 /** Where a repository keeps its iOS app: the root, or a conventional mobile folder. Only these
@@ -145,7 +145,7 @@ export async function createSimulator(name: string, base: Device): Promise<strin
   return stdout.trim()
 }
 
-export type RunRequest = {
+export type RunRequest = Pick<LaunchOptions, 'launchArgs' | 'env'> & {
   projectPath: string
   scheme: string
   configuration: string
@@ -178,10 +178,36 @@ export async function startRun(request: RunRequest, outFile: string): Promise<nu
     request.openSimulatorApp ? '1' : '0',
     request.logFile,
     request.consoleFile,
-    request.worktreePath
+    request.worktreePath,
+    String(request.env?.length ?? 0),
+    ...(request.env ?? []).map(([key, value]) => `${key}=${value}`),
+    ...(request.launchArgs ?? [])
   ]
   return spawnRunner(script, args, dirname(request.projectPath), outFile)
 }
+
+export const IOS_LAUNCH = String.raw`
+# Called inside console's pipeline so only the launch sees these variables.
+launch_app() {
+  local count="$1" prefix=SIMCTL_CHILD_
+  shift
+  if [ "$KIND" = device ]; then
+    prefix=DEVICECTL_CHILD_
+    # Mirror os_log/Logger messages to stderr unless the caller overrides the default.
+    export DEVICECTL_CHILD_OS_ACTIVITY_DT_MODE=YES
+  fi
+  while [ "$count" -gt 0 ]; do
+    export "$prefix$1"
+    shift
+    ((count--))
+  done
+  if [ "$KIND" = simulator ]; then
+    xcrun simctl launch --console --terminate-running-process "$UDID" "$BUNDLE_ID" "$@"
+  else
+    xcrun devicectl device process launch --device "$UDID" --terminate-existing --console "$BUNDLE_ID" -- "$@"
+  fi
+}
+`
 
 /**
  * The runner. It writes its phase to the status file (one word, `failed:<reason>` or
@@ -197,6 +223,7 @@ SCHEME="$6"; CONFIG="$7"; OPEN_SIM="$8"; LOG="$9"
 shift 9
 CONSOLE_LOG="$1"; [ -n "$CONSOLE_LOG" ] || CONSOLE_LOG=/dev/null
 WORKTREE="$2"
+shift 2 # Remaining arguments: environment count, KEY=VALUE pairs, then the app's argv.
 : > "$LOG"
 
 # Shows the simulator in the run's worktree's emulator pane: without --worktree Orca would put it in
@@ -214,6 +241,8 @@ console() {
   : > "$LAUNCH_OUT"
   (set -o pipefail; "$@" 2>&1 | tee "$LAUNCH_OUT" | tee -a "$CONSOLE_LOG")
 }
+
+${IOS_LAUNCH}
 
 trap 'status stopped; printf "\n\033[33m■ Stopped\033[0m\n"; exit 130' INT TERM
 
@@ -270,7 +299,7 @@ if [ "$KIND" = simulator ]; then
     --predicate "process == \"$EXECUTABLE\"" >> "$CONSOLE_LOG" 2>&1 &
   LOG_STREAM_PID=$!
   LAUNCH_STATUS=0
-  console xcrun simctl launch --console --terminate-running-process "$UDID" "$BUNDLE_ID" || LAUNCH_STATUS=$?
+  console launch_app "$@" || LAUNCH_STATUS=$?
   kill "$LOG_STREAM_PID" 2> /dev/null || true
   wait "$LOG_STREAM_PID" 2> /dev/null || true
   if [ "$LAUNCH_STATUS" -ne 0 ] && ! grep -q "$BUNDLE_ID: [0-9]" "$LAUNCH_OUT"; then
@@ -283,12 +312,9 @@ else
   touch "$MARK"
   status running
   : > "$CONSOLE_LOG"
-  # devicectl only bridges stdout/stderr: like Xcode, ask the app to mirror its os_log/Logger
-  # messages to stderr (devicectl passes DEVICECTL_CHILD_* to the app without the prefix).
-  export DEVICECTL_CHILD_OS_ACTIVITY_DT_MODE=YES
   # The console ends with an error too when the app is closed on the iPhone or another worktree
   # launches it: it only failed to launch if devicectl never said it launched it.
-  console xcrun devicectl device process launch --device "$UDID" --terminate-existing --console "$BUNDLE_ID" \
+  console launch_app "$@" \
     || grep -q "Launched application" "$LAUNCH_OUT" || fail "Could not launch the app (is the iPhone locked?)"
 fi
 
