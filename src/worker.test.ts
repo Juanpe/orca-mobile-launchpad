@@ -1,5 +1,5 @@
 // Runs the worker over a mock host and a throwaway worktree folder with an Xcode project in it.
-import { mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { spawn } from 'node:child_process'
 import { join } from 'node:path'
@@ -29,10 +29,10 @@ function hostFor(root: string, extra: Record<string, unknown> = {}) {
   })
 }
 
-// A stand-in for the runner script: stays alive a few seconds and does nothing else.
+// A stand-in for the runner script: records argv and stays alive a few seconds.
 const fakeRunnerDir = await mkdtemp(join(tmpdir(), 'launchpad-runner-'))
 process.env.MOBILE_LAUNCHPAD_RUNNER = join(fakeRunnerDir, 'runner.sh')
-await writeFile(process.env.MOBILE_LAUNCHPAD_RUNNER, 'sleep 4\n')
+await writeFile(process.env.MOBILE_LAUNCHPAD_RUNNER, 'printf "%s\\0" "$@" > "$1.args"\nsleep 4\n')
 process.env.MOBILE_LAUNCHPAD_WORKDIR = join(fakeRunnerDir, 'work')
 
 // The devices the worker sees instead of Xcode's and adb's.
@@ -268,13 +268,19 @@ test('launchpad run reports a failed build with its errors; status and stop work
     // The worker writes the command and marks itself alive within a second.
     await until(async () => (await readdir(join(process.env.MOBILE_LAUNCHPAD_WORKDIR!, 'requests'))).includes('.alive'))
 
-    const running = launchpad(join(root, 'ios'), 'run')
+    const running = launchpad(join(root, 'ios'), 'run', '--launch-arg', '--help', '--launch-arg', ' two words ',
+      '--env', 'MSG=hello=world', '--extra', 'ignored=android-only')
     await until(async () => (await worker.request('state.get')).run.phase === 'preparing')
-    const { logPath } = (await worker.request('state.get')).run
+    const { logPath, statusPath } = (await worker.request('state.get')).run
+    const runnerArgs = async () => (await readFile(statusPath + '.args', 'utf8').catch(() => '')).split('\0').slice(11, -1)
+    await until(async () => (await runnerArgs()).length > 0)
+    assert.deepEqual(await runnerArgs(), ['1', 'MSG=hello=world', '--help', ' two words '])
+    assert.equal(JSON.stringify(host.data().storage).includes('hello=world'), false)
     await writeFile(logPath!, '/a/b/Foo.swift:3:1: error: boom\n** BUILD FAILED **\n')
     await writeFile(logPath!.replace(/build-(\w+)\.log$/, 'status-$1.txt'), 'failed:Build failed\n')
     const result = await running
     assert.equal(result.code, 1, result.out)
+    assert.match(result.out, /warning: ignoring --extra on iOS/)
     assert.match(result.out, /▸ App \(Debug\) → iPhone 18 Pro {2}\[bill-customer\]/)
     assert.match(result.out, /✗ Build failed/)
     assert.match(result.out, /Foo\.swift:3:1: error: boom/)
@@ -286,6 +292,8 @@ test('launchpad run reports a failed build with its errors; status and stop work
     const again = await launchpad(root, 'run', '--no-wait', '--configuration', 'Release')
     assert.equal(again.code, 0, again.out)
     assert.match(again.out, /App \(Release\)/)
+    await until(async () => (await runnerArgs())[0] === '0')
+    assert.deepEqual(await runnerArgs(), ['0'])
     const stop = await launchpad(root, 'stop')
     assert.match(stop.out, /Stopped App in bill-customer/)
     assert.equal((await worker.request('state.get')).run.phase, 'stopped')
@@ -364,10 +372,15 @@ test('a worktree with iOS and Android: switching platform resets variant and des
       destination: { platform: 'android', kind: 'simulator', udid: 'Pixel_9', name: 'Pixel 9' }
     })
     await until(async () => (await readdir(join(process.env.MOBILE_LAUNCHPAD_WORKDIR!, 'requests'))).includes('.alive'))
-    const run = await launchpad(root, 'run', '--android', '--no-wait', '--configuration', 'internal')
+    const run = await launchpad(root, 'run', '--android', '--no-wait', '--configuration', 'internal',
+      '--env', 'X=ios-only', '--launch-arg', '--device', '--extra', 'one= hello ', '--extra', 'two=a=b')
     assert.equal(run.code, 0, run.out)
     assert.match(run.out, /▸ Brewlog \(internal\) → Pixel 9/)
+    assert.match(run.out, /warning: ignoring --launch-arg, --env on Android/)
     s = await worker.request('state.get')
+    const argv = () => readFile(s.run.statusPath + '.args', 'utf8').catch(() => '')
+    await until(async () => !!(await argv()))
+    assert.deepEqual((await argv()).split('\0').slice(12, -1), ['--es', "'one'", "' hello '", '--es', "'two'", "'a=b'"])
     assert.equal(s.run.phase, 'preparing')
     assert.equal(s.config.scheme, ':app')
     s = await worker.request('stop', {})

@@ -4,7 +4,7 @@ import { progressOf } from './progress'
 import { createHash } from 'node:crypto'
 import { chmod, mkdir, readdir, readFile, realpath, rename, rm, utimes, writeFile } from 'node:fs/promises'
 import { exec, shellQuote } from './exec'
-import { CLI_SCRIPT, parseRequest, type CliRequest } from './cli'
+import { CLI_SCRIPT, launchWarning, parseRequest, type CliRequest } from './cli'
 import { join } from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
 import './protocol'
@@ -30,6 +30,7 @@ import {
   worktreeSimulatorName,
   type Destination,
   type Device,
+  type LaunchOptions,
   type LaunchpadState,
   type OtherRun,
   type PlatformChoice,
@@ -496,7 +497,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     return (await orca.host.call('terminal.focus', { terminalId: terminalId! })).focused
   }
 
-  type Overrides = { destination?: Device; scheme?: string; configuration?: string; platform?: Platform }
+  type Overrides = LaunchOptions & { destination?: Device; scheme?: string; configuration?: string; platform?: Platform }
 
   /** Makes `project` the worktree's project. Another project of the same platform keeps the variant
    *  and destination; switching platform puts the current choices aside and brings back those the
@@ -588,6 +589,9 @@ export default function activate(orca: OrcaWorkerApi): void {
       {
         platform,
         config: { project: config.project!, scheme: config.scheme!, configuration: config.configuration, destination: config.destination! },
+        launchArgs: overrides.launchArgs,
+        env: overrides.env,
+        extras: overrides.extras,
         statusFile,
         logFile,
         consoleFile,
@@ -885,13 +889,15 @@ export default function activate(orca: OrcaWorkerApi): void {
         request.platform ?? (saved.project && projects.some((p) => p.path === saved.project) ? platformOf(saved.project, projects) : projects[0]?.platform ?? 'ios')
       const wantsDevice = request.device !== undefined || request.simulator !== undefined
       const destination = wantsDevice ? destinationFor((await listDevices()).devices, platform, workspace, request) : undefined
-      const run = await launch(workspace, projects, { destination, scheme: request.scheme, configuration: request.configuration, platform })
+      const { scheme, configuration, launchArgs, env, extras } = request
+      const run = await launch(workspace, projects, { destination, scheme, configuration, platform, launchArgs, env, extras })
       const key = runKey(workspace.path, run.platform ?? platform)
       waiters.set(key, [...(waiters.get(key) ?? []), id])
       const config = await readConfig(workspace.path)
       await publish()
       await answer(`res-${id}.sh`, {
         OK: 1,
+        WARNING: launchWarning(run.platform ?? platform, request),
         WORKSPACE: workspace.name,
         SCHEME: run.scheme,
         CONFIGURATION: config.configuration,

@@ -130,6 +130,26 @@ launchpad run --configuration Release --follow   # print the build output as it 
 launchpad status | stop | devices
 ```
 
+### Pass options to the app for one run
+
+```sh
+launchpad run --ios --launch-arg -AppleLanguages --launch-arg '(es)' --env 'GREETING=Hola Juanpe'
+launchpad run --android --extra 'com.example.message=Hola Juanpe' --extra 'query=a=b'
+```
+
+Repeat each flag as needed. Launchpad keeps the order and never saves these options
+in the worktree settings. Options for the other platform produce a warning and are ignored.
+
+- `--launch-arg VALUE` passes the next token as one iOS argument, even if it starts with `-`.
+- `--env KEY=VALUE` sets an iOS app environment variable on a simulator or phone.
+  Keys must match `[A-Za-z_][A-Za-z0-9_]*`.
+- `--extra KEY=VALUE` sends a string extra to the Android launcher activity.
+  Keys must match `[A-Za-z0-9_][A-Za-z0-9_.-]*`.
+
+Quote each token that contains spaces or shell characters. Values may be empty
+and may contain more `=` signs. Line breaks are rejected. Avoid passing secrets
+on the command line because they can appear in process listings and shell history.
+
 | Exit code | Meaning |
 | --- | --- |
 | `0` | The app is running, or ran and exited |

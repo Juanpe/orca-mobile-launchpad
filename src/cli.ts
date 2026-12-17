@@ -2,26 +2,48 @@
 // folder: it drops a request, the worker (which looks every second) answers with a file of shell
 // assignments the command sources, and writes another one when the run ends.
 
+import type { LaunchOptions, Platform } from './types'
+
 /** The request a `launchpad` invocation leaves: one `key<TAB>value` per line. */
-export type CliRequest = {
+export type CliRequest = LaunchOptions & {
   cmd: 'run' | 'stop' | 'status' | 'devices'
   cwd?: string
   device?: string // present (maybe empty) with --device
   simulator?: string // present (maybe empty) with --simulator
   scheme?: string
   configuration?: string
-  platform?: 'ios' | 'android'
+  platform?: Platform
 }
 
+// Shared by the Bash CLI and the worker reading its inbox.
+const envPrefix = /^[A-Za-z_][A-Za-z0-9_]*=/
+const extraPrefix = /^[A-Za-z0-9_][A-Za-z0-9_.-]*=/
+
 export function parseRequest(text: string): CliRequest | null {
-  const fields: Record<string, string> = {}
+  const fields: Record<string, string> = Object.create(null)
+  const options: LaunchOptions = {}
+  if (/[\r\0]/.test(text)) return null
   for (const line of text.split('\n')) {
+    if (!line) continue
     const tab = line.indexOf('\t')
-    if (tab > 0) fields[line.slice(0, tab)] = line.slice(tab + 1)
+    if (tab < 1) return null
+    const key = line.slice(0, tab)
+    const value = line.slice(tab + 1)
+    if (key === '--launch-arg') {
+      (options.launchArgs ??= []).push(value)
+    } else if (key === '--env' || key === '--extra') {
+      if (!(key === '--env' ? envPrefix : extraPrefix).test(value)) return null
+      const equals = value.indexOf('=')
+      const pairs = key === '--env' ? (options.env ??= []) : (options.extras ??= [])
+      pairs.push([value.slice(0, equals), value.slice(equals + 1)])
+    } else {
+      fields[key] = value
+    }
   }
   const cmd = fields.cmd
   if (cmd !== 'run' && cmd !== 'stop' && cmd !== 'status' && cmd !== 'devices') return null
-  const request: CliRequest = { cmd }
+  if (cmd !== 'run' && Object.keys(options).length) return null
+  const request: CliRequest = { cmd, ...options }
   for (const key of ['cwd', 'device', 'simulator', 'scheme', 'configuration'] as const) {
     if (key in fields) request[key] = fields[key]
   }
@@ -29,9 +51,17 @@ export function parseRequest(text: string): CliRequest | null {
   return request
 }
 
+export function launchWarning(platform: Platform, options: LaunchOptions): string {
+  const ignored = platform === 'ios'
+    ? [options.extras?.length && '--extra']
+    : [options.launchArgs?.length && '--launch-arg', options.env?.length && '--env']
+  const flags = ignored.filter(Boolean).join(', ')
+  return flags ? `ignoring ${flags} on ${platform === 'ios' ? 'iOS' : 'Android'}` : ''
+}
+
 /**
  * The command itself, written by the worker next to its requests folder (`REQ_DIR` is set in the
- * line the worker puts first). Plain bash so any agent can run it; no `${` (TypeScript template).
+ * line the worker puts first). Only the fixed validation patterns are embedded in the script.
  */
 export const CLI_SCRIPT = String.raw`
 usage() {
@@ -57,7 +87,13 @@ Options for run:
   --configuration NAME   iOS: Debug or Release. Android: the build variant, such as debug.
   --follow               Print the build output as it goes (default: one line per step).
   --no-wait              Start the run and exit at once.
-  What you pass becomes the worktree's choice in Orca's panel as well.
+  The panel remembers the selected app, destination and build settings.
+
+Launch options for run (repeatable, never saved, ignored with a warning on other platforms):
+  --launch-arg VALUE     iOS: one argument, even if it starts with a dash.
+  --env KEY=VALUE        iOS: an environment variable for the app.
+  --extra KEY=VALUE      Android: a string extra for the launcher intent.
+  Quote values containing spaces. Only the first = separates the key and value.
 
 Exit codes: 0 the app is running (or ran and exited), 1 the build or launch failed,
 2 the app crashed, 3 Mobile Launchpad is not reachable (is Orca open?), 4 bad usage, 130 stopped.
@@ -90,6 +126,7 @@ ask() {
     if [ -n "$SCHEME_ARG" ]; then printf 'scheme\t%s\n' "$SCHEME_ARG"; fi
     if [ -n "$CONFIG_ARG" ]; then printf 'configuration\t%s\n' "$CONFIG_ARG"; fi
     if [ -n "$PLATFORM" ]; then printf 'platform\t%s\n' "$PLATFORM"; fi
+    printf '%s' "$LAUNCH_FIELDS"
   } > "$tmp"
   mv "$tmp" "$REQ_DIR/req-$ID.txt"
   local i=0
@@ -112,6 +149,23 @@ case "$CMD" in
   *) usage >&2; exit 4 ;;
 esac
 
+# No field may insert a new line in the request, including legacy options and cwd.
+for token in "$PWD" "$@"; do
+  case "$token" in *$'\n'*|*$'\r'*) die "line breaks are not allowed in arguments or paths" ;; esac
+done
+
+launch_field() {
+  local LC_ALL=C
+  [ "$CMD" = run ] || die "$1 is only valid for run"
+  [ $# -ge 2 ] || die "$1 needs a value"
+  case "$1" in
+    --env) [[ "$2" =~ ${envPrefix.source} ]] || die "--env needs KEY=VALUE with a valid environment variable name" ;;
+    --extra) [[ "$2" =~ ${extraPrefix.source} ]] || die "--extra needs KEY=VALUE with a valid extra name" ;;
+  esac
+  LAUNCH_FIELDS+="$1"$'\t'"$2"$'\n'
+}
+
+LAUNCH_FIELDS=""
 HAS_DEVICE=0; DEVICE=""; HAS_SIM=0; SIM=""; SCHEME_ARG=""; CONFIG_ARG=""; PLATFORM=""; FOLLOW=0; WAIT=1
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -125,6 +179,7 @@ while [ $# -gt 0 ]; do
     --configuration) [ $# -ge 2 ] || die "--configuration needs a name"; CONFIG_ARG="$2"; shift ;;
     --ios) PLATFORM=ios ;;
     --android) PLATFORM=android ;;
+    --launch-arg | --env | --extra) launch_field "$@"; shift ;;
     --follow) FOLLOW=1 ;;
     --no-wait) WAIT=0 ;;
     -h | --help) usage; exit 0 ;;
@@ -145,6 +200,7 @@ case "$CMD" in
     exit 0 ;;
 esac
 
+[ -n "$WARNING" ] && printf 'launchpad: warning: %s\n' "$WARNING" >&2
 say "▸ $SCHEME ($CONFIGURATION) → $DESTINATION  [$WORKSPACE]"
 say "  Follow it in Orca's Mobile Launchpad panel; build log: $LOG_FILE"
 [ "$WAIT" = 1 ] || exit 0

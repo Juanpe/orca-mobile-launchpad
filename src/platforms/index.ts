@@ -1,6 +1,6 @@
 // One door to both adapters: the worker asks here and the project's platform picks iOS or Android.
 import { readFile } from 'node:fs/promises'
-import type { Destination, Device, Platform, ProjectRef, WorkspaceConfig } from '../types'
+import type { Destination, Device, LaunchOptions, Platform, ProjectRef, WorkspaceConfig } from '../types'
 import { worktreeSimulatorName } from '../types'
 import { exec } from '../exec'
 import {
@@ -90,7 +90,7 @@ export function chooseDestination(
   return own(saved) ?? own(lastUsed) ?? defaultDestination(platform, devices.filter((d) => d.kind === 'simulator' || d.state === 'connected'), workspaceName)
 }
 
-export type StartRequest = {
+export type StartRequest = LaunchOptions & {
   platform: Platform
   config: Required<Pick<WorkspaceConfig, 'project' | 'scheme' | 'configuration' | 'destination'>>
   statusFile: string
@@ -109,6 +109,7 @@ export function startRun(request: StartRequest, outFile: string): Promise<number
         projectPath: config.project,
         module: config.scheme,
         variant: config.configuration,
+        extras: request.extras,
         destination: config.destination,
         statusFile: request.statusFile,
         logFile: request.logFile,
@@ -124,6 +125,8 @@ export function startRun(request: StartRequest, outFile: string): Promise<number
       projectPath: config.project,
       scheme: config.scheme,
       configuration: config.configuration,
+      launchArgs: request.launchArgs,
+      env: request.env,
       destination: config.destination,
       statusFile: request.statusFile,
       logFile: request.logFile,

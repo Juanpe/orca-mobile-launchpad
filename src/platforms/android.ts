@@ -4,8 +4,8 @@ import { existsSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join, relative } from 'node:path'
-import { exec } from '../exec'
-import type { Destination, Device, ProjectRef } from '../types'
+import { exec, shellQuote } from '../exec'
+import type { Destination, Device, LaunchOptions, ProjectRef } from '../types'
 import {
   adbTransport,
   avdApiLevel,
@@ -146,7 +146,7 @@ export async function listAndroidDevices(): Promise<{ devices: Device[]; error?:
   return { devices }
 }
 
-export type AndroidRunRequest = {
+export type AndroidRunRequest = Pick<LaunchOptions, 'extras'> & {
   projectPath: string
   module: string
   variant: string
@@ -157,6 +157,11 @@ export type AndroidRunRequest = {
   /** The worktree whose emulator pane shows the device. */
   worktreePath: string
   openEmulatorPane: boolean
+}
+
+/** adb joins its shell arguments with spaces. Quote each word for the device's shell. */
+export function intentExtras(extras: LaunchOptions['extras'] = []): string[] {
+  return extras.flatMap(([key, value]) => ['--es', shellQuote(key), shellQuote(value)])
 }
 
 export async function startAndroidRun(request: AndroidRunRequest, outFile: string): Promise<number> {
@@ -173,17 +178,19 @@ export async function startAndroidRun(request: AndroidRunRequest, outFile: strin
     sdkDir(),
     javaHome(),
     request.consoleFile,
-    request.worktreePath
+    request.worktreePath,
+    ...intentExtras(request.extras)
   ]
   return spawnRunner(script, args, request.projectPath, outFile)
 }
+
+export const ANDROID_LAUNCH = `"$ADB" -s "$SERIAL" shell am start -W -n "$ACTIVITY" "$@"`
 
 /**
  * The Android runner, the counterpart of ios.ts's RUN_SCRIPT, with the same status words.
  * Steps: start the emulator (or check the phone), `gradlew :module:assembleVariant`, `adb install`,
  * launch the launcher activity, then follow the app's logcat until its process ends; a crash in
  * logcat's crash buffer marks the run `crashed:<file>`.
- * No `${` anywhere (String.raw still interpolates).
  */
 export const ANDROID_RUN_SCRIPT = String.raw`#!/bin/bash
 # Mobile Launchpad Android runner. Written by the Mobile Launchpad Orca plugin; rewritten on every run.
@@ -193,6 +200,7 @@ shift 9
 JDK="$1"
 CONSOLE_LOG="$2"; [ -n "$CONSOLE_LOG" ] || CONSOLE_LOG=/dev/null
 WORKTREE="$3"
+shift 3 # Remaining arguments are --es triples, quoted for the remote shell.
 : > "$LOG"
 export ANDROID_HOME="$SDK"
 STUDIO_JDK="/Applications/Android Studio.app/Contents/jbr/Contents/Home"
@@ -290,7 +298,7 @@ step "Launching $PKG (Stop in Mobile Launchpad ends the app)"
 "$ADB" -s "$SERIAL" logcat -b crash -c > /dev/null 2>&1
 ACTIVITY="$("$ADB" -s "$SERIAL" shell cmd package resolve-activity --brief -c android.intent.category.LAUNCHER "$PKG" 2> /dev/null | tr -d '\r' | tail -1)"
 case "$ACTIVITY" in */*) ;; *) fail "$PKG has no launcher activity" ;; esac
-"$ADB" -s "$SERIAL" shell am start -W -n "$ACTIVITY" 2>&1 | tee -a "$LOG" | grep -q "Error" && fail "Could not launch the app"
+${ANDROID_LAUNCH} 2>&1 | tee -a "$LOG" | grep -q "Error" && fail "Could not launch the app"
 
 APP_PID=""
 for i in $(seq 1 20); do
