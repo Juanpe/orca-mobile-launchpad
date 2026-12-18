@@ -15,7 +15,8 @@ export function parseSimctlDevices(json: string): Device[] {
   const data = JSON.parse(json) as { devices?: Record<string, SimctlDevice[]> }
   const out: Device[] = []
   for (const [runtimeId, devices] of Object.entries(data.devices ?? {})) {
-    const match = /SimRuntime\.iOS-(\d+)-(\d+)(?:-(\d+))?$/.exec(runtimeId)
+    // Matches both standard (`SimRuntime.iOS-27-0`) and specialized (`SimRuntime.iOS-27-2-iPhone19-4`) runtimes.
+    const match = /SimRuntime\.iOS-(\d+)-(\d+)(?:-(\d+))?(?:-[A-Za-z][A-Za-z0-9-]*)?$/.exec(runtimeId)
     if (!match) continue // watchOS, tvOS, visionOS: not yet
     const os = [match[1], match[2], match[3]].filter(Boolean).join('.')
     for (const d of devices) {
@@ -42,40 +43,85 @@ export function parseSimctlDevices(json: string): Device[] {
 
 type DevicectlDevice = {
   identifier: string
-  connectionProperties?: { transportType?: string; tunnelState?: string }
-  deviceProperties?: { name?: string; osVersionNumber?: string }
-  hardwareProperties?: { udid?: string; reality?: string; platform?: string }
+  connectionProperties?: { transportType?: string; tunnelState?: string; pairingState?: string }
+  deviceProperties?: { name?: string; osVersionNumber?: string; developerModeStatus?: string }
+  hardwareProperties?: { udid?: string; reality?: string; platform?: string; marketingName?: string }
+  properties?: {
+    connection?: { transportType?: string; state?: string; pairingState?: string }
+    hardware?: { udid?: string; reality?: string; platform?: string; marketingName?: string }
+    software?: { osVersionNumber?: { stringValue?: string } }
+    state?: { name?: string; developerModeStatus?: string | { disabled?: unknown; enabled?: unknown } }
+  }
 }
 
-/** `xcrun devicectl list devices --json-output <file>` → physical iOS devices, connected first. */
+function isDeveloperModeDisabled(status: unknown): boolean {
+  if (typeof status === 'string') return status.toLowerCase() === 'disabled'
+  if (status && typeof status === 'object') return 'disabled' in status
+  return false
+}
+
+/** `xcrun devicectl list devices --json-output <file>` → physical iOS devices, connected first
+ *  (USB cable before Wi-Fi). Supports both legacy `*Properties` and Xcode 27 `properties.*` schemas. */
 export function parseDevicectlDevices(json: string): Device[] {
   const data = JSON.parse(json) as { result?: { devices?: DevicectlDevice[] } }
   const out: Device[] = []
   for (const d of data.result?.devices ?? []) {
-    const hw = d.hardwareProperties ?? {}
-    if (hw.reality !== 'physical' || hw.platform !== 'iOS') continue
-    const conn = d.connectionProperties ?? {}
+    const hw = d.properties?.hardware ?? d.hardwareProperties ?? {}
+    const legacyHw = d.hardwareProperties ?? {}
+    const reality = hw.reality ?? legacyHw.reality
+    const platform = hw.platform ?? legacyHw.platform
+    if (reality !== 'physical' || platform !== 'iOS') continue
+
+    const conn = d.properties?.connection ?? d.connectionProperties ?? {}
+    const legacyConn = d.connectionProperties ?? {}
+    const transportType = conn.transportType ?? legacyConn.transportType
+    // Read connection-level state (`properties.connection.state`, not `properties.state`).
+    const connState = ('state' in conn ? conn.state : undefined) ?? legacyConn.tunnelState
+    const pairingState = conn.pairingState ?? legacyConn.pairingState
     const transport =
-      conn.transportType === 'wired'
+      transportType === 'wired'
         ? 'cable'
-        : conn.transportType === 'localNetwork'
+        : transportType === 'localNetwork'
           ? 'wifi'
           : undefined
-    const connected = conn.tunnelState === 'connected' || transport !== undefined
+
+    const devState = d.properties?.state
+    const legacyDev = d.deviceProperties ?? {}
+    const devModeDisabled =
+      isDeveloperModeDisabled(devState?.developerModeStatus) ||
+      isDeveloperModeDisabled(legacyDev.developerModeStatus)
+    const unpaired = Boolean(pairingState && pairingState !== 'paired')
+    // Idle Wi-Fi devices report `connState: 'disconnected'` with `transportType: 'localNetwork'`
+    // (on-demand CoreDevice tunnel); truly offline devices report `connState: 'unavailable'`.
+    const reachable = connState === 'connected' || (transport !== undefined && connState !== 'unavailable')
+    const connected = reachable && !devModeDisabled && !unpaired
+    const unavailableReason = connected
+      ? undefined
+      : unpaired
+        ? 'Trust this Mac'
+        : devModeDisabled
+          ? 'Enable Developer Mode'
+          : 'Offline'
+    const model = hw.marketingName ?? legacyHw.marketingName
+    const os = d.properties?.software?.osVersionNumber?.stringValue ?? legacyDev.osVersionNumber ?? ''
+
     out.push({
       platform: 'ios',
       kind: 'device',
       // xcodebuild's `-destination id=` wants the hardware UDID; devicectl accepts it too.
-      udid: hw.udid ?? d.identifier,
-      name: d.deviceProperties?.name ?? 'iPhone',
+      udid: hw.udid ?? legacyHw.udid ?? d.identifier,
+      name: devState?.name ?? legacyDev.name ?? 'iPhone',
       state: connected ? 'connected' : 'unavailable',
       ...(transport ? { transport } : {}),
-      os: d.deviceProperties?.osVersionNumber ?? ''
+      ...(model ? { model } : {}),
+      ...(unavailableReason ? { unavailableReason } : {}),
+      os
     })
   }
   return out.sort(
     (a, b) =>
       Number(b.state === 'connected') - Number(a.state === 'connected') ||
+      Number(b.transport === 'cable') - Number(a.transport === 'cable') ||
       a.name.localeCompare(b.name)
   )
 }
@@ -138,25 +184,40 @@ export function schemeBuildsApp(xml: string): boolean {
 }
 
 /** The lines worth showing from a failed `xcodebuild` or Gradle log: compiler and linker errors first,
- *  then the build's own summary, without duplicates. */
+ *  then the build's own summary, without duplicates. When an error header ends with `:` (such as
+ *  `xcodebuild: error: Could not resolve package dependencies:`), also captures the indented detail lines. */
 export function extractBuildErrors(log: string, max = 12): string[] {
   const seen = new Set<string>()
   const out: string[] = []
-  for (const raw of log.split('\n')) {
+  const lines = log.split('\n')
+  const pushLine = (line: string): boolean => {
+    const short = line.replace(/file:\/\//g, '').replace(/\/(?:[^/\s:]+\/)+([^/\s:]+:\d+(?::\d+)?)/g, '$1')
+    if (seen.has(short)) return false
+    seen.add(short)
+    out.push(short.length > 300 ? `${short.slice(0, 300)}…` : short)
+    return true
+  }
+  for (let i = 0; i < lines.length; i++) {
+    const raw = lines[i]!
     const line = raw.trim()
     if (
-      // xcodebuild, then Gradle: Kotlin's `e: file:///…`, javac/aapt `ERROR:`, Gradle's summary.
-      !/(\berror:|❌|fatal error|\*\* BUILD FAILED \*\*|Command \w+ failed|xcodebuild: error|✗ |^e: |^ERROR:|FAILURE: Build failed|^> Task \S+ FAILED|^> (?!Task |Configure ))/.test(line) ||
+      // xcodebuild, devicectl, then Gradle: Kotlin's `e: file:///…`, javac/aapt `ERROR:`, Gradle's summary.
+      !/(\berror:|❌|fatal error|\*\* BUILD FAILED \*\*|Command \w+ failed|xcodebuild: error|Underlying Error:|✗ |^e: |^ERROR:|FAILURE: Build failed|^> Task \S+ FAILED|^> (?!Task |Configure ))/.test(line) ||
       /^\s*$/.test(line)
     ) {
       continue
     }
-    // Make absolute paths short: keep the file name and position.
-    const short = line.replace(/file:\/\//g, '').replace(/\/(?:[^/\s:]+\/)+([^/\s:]+:\d+(?::\d+)?)/g, '$1')
-    if (seen.has(short)) continue
-    seen.add(short)
-    out.push(short.length > 300 ? `${short.slice(0, 300)}…` : short)
+    pushLine(line)
     if (out.length >= max) break
+    if (line.endsWith(':')) {
+      let extra = 0
+      while (i + 1 < lines.length && extra < 2 && out.length < max) {
+        const nextRaw = lines[i + 1]!
+        if (!/^[ \t]+\S/.test(nextRaw)) break
+        i++
+        if (pushLine(nextRaw.trim())) extra++
+      }
+    }
   }
   return out
 }
